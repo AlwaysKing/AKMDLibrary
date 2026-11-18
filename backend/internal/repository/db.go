@@ -112,6 +112,18 @@ func (db *DB) migrate() error {
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
 			UNIQUE(user_id, space_slug)
 		)`,
+		// No FK to pages: soft-delete removes the pages cache row but keeps the
+		// file/frontmatter page ID so restore can reconnect per-user toggle state.
+		`CREATE TABLE IF NOT EXISTS user_toggle_states (
+			user_id INTEGER NOT NULL,
+			page_id TEXT NOT NULL,
+			block_id TEXT NOT NULL,
+			expanded BOOLEAN NOT NULL DEFAULT 1,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (user_id, page_id, block_id),
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_toggle_states_page_id ON user_toggle_states(page_id)`,
 		`CREATE TABLE IF NOT EXISTS site_settings (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL,

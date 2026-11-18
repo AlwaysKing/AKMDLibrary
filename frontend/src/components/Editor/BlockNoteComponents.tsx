@@ -26,6 +26,7 @@ import { parseDatabaseMarkdown } from './database/viewConfig';
 import { personalApi } from '../../api/personal';
 import { usePersonalStore } from '../../stores/personalStore';
 import { getEditorPageContext } from './EditorPageContext';
+import { moveToggleState } from './toggleStateStore';
 
 // ==================== Menu Context ====================
 interface MenuContextValue {
@@ -1954,6 +1955,7 @@ function setPermanentBlockAnchorId(editor: any, blockId: string): string | null 
     { ...blockInfo.node.attrs, id: anchorId },
     blockInfo.node.marks,
   );
+  moveToggleState(editor, blockId, anchorId);
   pmView.dispatch(tr);
   return anchorId;
 }

@@ -18,11 +18,12 @@ import {
 import { getDefaultReactSlashMenuItems } from '@blocknote/react';
 import { zh } from '@blocknote/core/locales';
 import '@blocknote/react/style.css';
-import { markdownToBlocks, blocksToMarkdown } from '../../utils/markdown';
+import { markdownToBlocks, blocksToMarkdown, needsToggleMarkdownMigration } from '../../utils/markdown';
 import { blockNoteComponents, setBlockSelection, getSelectedBlockIds, normalizeSelectedBlockIds, isDragMenuOpen, setSyntheticDragHandleTarget, GROUP_ORDER, ColorListContent, findBlockDeep, SLASH_MENU_ENGLISH } from './BlockNoteComponents';
 import { removeBlocksEnhanced } from './blockHelpers';
 import { PageReferenceBlockSpec } from './PageReferenceBlock';
 import { ControlledHeadingBlockSpec, ControlledToggleListItemBlockSpec } from './ControlledToggleBlocks';
+import { flushToggleStateSaves, getToggleExpanded, hydratePageToggleStates, setToggleEditorContext } from './toggleStateStore';
 import { TextSelection, NodeSelection } from '@tiptap/pm/state';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
@@ -124,7 +125,7 @@ function createEditorSchema(codeTheme: CodeThemeValue) {
   return BlockNoteSchema.create({
     blockSpecs: {
       ...defaultBlockSpecs,
-      // 展开状态受控为 block 属性（props.expanded），替代默认的 localStorage 视图旁路
+      // 展开状态存放在用户级旁路 store 中，不进入文档
       heading: ControlledHeadingBlockSpec,
       toggleListItem: ControlledToggleListItemBlockSpec,
       codeBlock: codeBlockSpec as any,
@@ -584,14 +585,14 @@ function getBlockOuterById(container: HTMLElement, blockId: string): Element | n
   return container.querySelector(`.bn-block[data-id="${CSS.escape(blockId)}"]`)?.closest('.bn-block-outer') || null;
 }
 
-function isToggleExpandedInDom(container: HTMLElement, block: any): boolean {
+function isToggleExpandedInDom(container: HTMLElement, block: any, editor: any): boolean {
   if (!isToggleBlock(block) || !block?.id) return false;
   const blockOuter = getBlockOuterById(container, block.id as string);
   const toggleWrapper = blockOuter?.querySelector('.bn-toggle-wrapper');
   const expandedAttr = toggleWrapper?.getAttribute('data-show-children');
   if (expandedAttr === 'true') return true;
   if (expandedAttr === 'false') return false;
-  return block.props?.expanded !== false;
+  return getToggleExpanded(editor, block.id);
 }
 
 function isSyncedBlockOuterActive(syncOuter: Element): boolean {
@@ -2616,6 +2617,29 @@ interface PageEditorProps {
   codeTheme?: CodeThemeValue;
 }
 
+export function PageEditor(props: PageEditorProps) {
+  const { spaceSlug, pageId } = props.pageIdentity;
+  const [toggleStatesReady, setToggleStatesReady] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setToggleStatesReady(false);
+    void hydratePageToggleStates(spaceSlug, pageId).finally(() => {
+      if (!cancelled) setToggleStatesReady(true);
+    });
+    return () => {
+      cancelled = true;
+      void flushToggleStateSaves(pageId);
+    };
+  }, [spaceSlug, pageId]);
+
+  if (!toggleStatesReady) {
+    return <div className="min-h-[80px]" aria-busy="true" />;
+  }
+
+  return <PageEditorContent key={`${spaceSlug}:${pageId}`} {...props} />;
+}
+
 type FileUploadVisualState = {
   progress: number;
   status: 'uploading' | 'error';
@@ -2632,7 +2656,7 @@ const IMAGE_TOOLBAR_ICONS = {
   replace: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 10.5L5 13l2.5-2.5"/><path d="M5 3v10"/><path d="M13.5 5.5L11 3 8.5 5.5"/><path d="M11 13V3"/></svg>`,
 };
 
-export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncStatusChange, registerMarkdownGetter, disableMirror = false, readOnly = false, codeTheme }: PageEditorProps) {
+function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncStatusChange, registerMarkdownGetter, disableMirror = false, readOnly = false, codeTheme }: PageEditorProps) {
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
   const immediateSyncInFlightRef = useRef<Promise<void> | null>(null);
   const immediateSyncQueuedRef = useRef(false);
@@ -2676,6 +2700,10 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
   const resolvedCodeTheme = normalizeCodeTheme(codeTheme);
   const schema = useMemo(() => createEditorSchema(resolvedCodeTheme), [resolvedCodeTheme]);
   const initialBlocks = useMemo(() => markdownToBlocks(initialContent) as any[], [initialContent]);
+  const toggleMigrationNeeded = useMemo(
+    () => needsToggleMarkdownMigration(initialContent),
+    [initialContent],
+  );
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const editor = useCreateBlockNote({
@@ -2691,6 +2719,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
     },
     _tiptapOptions: { extensions: [CustomTabIndent, CustomInputRules, NumberedListIndexFix, InternalLinkBadge, TableCellHighlight, TableHeaderIndicators, ColumnDropPlugin, FindReplaceExtension] },
   } as any);
+  setToggleEditorContext(editor, identityRef.current);
 
   // Wire up the editor ref for ToggleHeadingInputRules
   useEffect(() => {
@@ -5298,6 +5327,26 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
     onSyncStatusChangeRef.current?.('syncing');
   }, [editor, persistFileContentBlocks, serializeEditorMarkdown]);
 
+  // 旧 toggle 的 expanded 属性和 block anchor 只做一次迁移：补稳定 id，
+  // 之后展开状态只走用户级旁路接口，不再改动正文。
+  useEffect(() => {
+    if (!toggleMigrationNeeded || readOnly) return;
+    hasChangesRef.current = true;
+    onSyncStatusChangeRef.current?.('unsaved');
+
+    if (disableMirrorRef.current) return;
+    const timer = setTimeout(() => {
+      void triggerMirror()
+        .then(() => flushSync())
+        .catch((err) => {
+          hasChangesRef.current = true;
+          onSyncStatusChangeRef.current?.('unsaved');
+          console.error('[PageEditor] Toggle markdown migration failed:', err);
+        });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [readOnly, toggleMigrationNeeded, triggerMirror]);
+
   // Cmd+S / Ctrl+S: immediate mirror + flush sync
   useEffect(() => {
     if (readOnly) return;
@@ -6202,7 +6251,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
           currentBlock &&
           selection?.empty &&
           isToggleBlock(currentBlock) &&
-          isToggleExpandedInDom(container, currentBlock)
+          isToggleExpandedInDom(container, currentBlock, editor)
         ) {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -6234,7 +6283,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
           currentBlock &&
           selection?.empty &&
           isToggleBlock(currentBlock) &&
-          !isToggleExpandedInDom(container, currentBlock)
+          !isToggleExpandedInDom(container, currentBlock, editor)
         ) {
           e.preventDefault();
           e.stopImmediatePropagation();

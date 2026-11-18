@@ -1,0 +1,1185 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index 3d6133a..7505df3 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -101,6 +101,7 @@ func New(cfg Config) (*App, error) {
+ 	prefRepo := repository.NewPreferenceRepository(db)
+ 	siteSettingRepo := repository.NewSiteSettingRepository(db)
+ 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
++	toggleStateRepo := repository.NewToggleStateRepository(db)
+ 
+ 	// Initialize services
+ 	authService := service.NewAuthService(userRepo, cfg.JWTSecret)
+@@ -115,6 +116,7 @@ func New(cfg Config) (*App, error) {
+ 	application.gitSyncWorker = gitSyncWorker
+ 	pageService := service.NewPageService(docsDir)
+ 	pageService.SetGitSyncWorker(gitSyncWorker)
++	pageService.SetToggleStateRepository(toggleStateRepo)
+ 	spaceService := service.NewSpaceService(spaceRepo, memberRepo, pageService, docsDir)
+ 	spaceService.SetGitSyncWorker(gitSyncWorker)
+ 	// Inject feature-flag probe so the worker skips spaces with git disabled.
+@@ -127,6 +129,7 @@ func New(cfg Config) (*App, error) {
+ 		return space.ParseFeatureFlags().Git
+ 	})
+ 	prefService := service.NewPreferenceService(prefRepo)
++	toggleStateService := service.NewToggleStateService(toggleStateRepo)
+ 	siteSettingService := service.NewSiteSettingService(siteSettingRepo)
+ 	// Claude config store
+ 	claudeConfigStore := claude.NewConfigStore(dataDir, siteSettingRepo)
+@@ -138,6 +141,7 @@ func New(cfg Config) (*App, error) {
+ 	searchService := service.NewSearchService(docsDir)
+ 	databaseService := service.NewDatabaseService(docsDir)
+ 	databaseService.SetGitSyncWorker(gitSyncWorker)
++	databaseService.SetToggleStateRepository(toggleStateRepo)
+ 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
+ 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
+ 
+@@ -169,6 +173,7 @@ func New(cfg Config) (*App, error) {
+ 	filesHandler := handler.NewFilesHandler(docsDir, spaceService)
+ 	syncedBlockHandler := handler.NewSyncedBlockHandler(pageService, spaceService)
+ 	databaseHandler := handler.NewDatabaseHandler(databaseService, spaceService)
++	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
+ 
+ 	// Initialize middleware
+ 	authMiddleware := middleware.NewAuthMiddleware(authService)
+@@ -262,6 +267,8 @@ func New(cfg Config) (*App, error) {
+ 		r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
+ 		r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
+ 		r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
++		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
++		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
+ 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
+ 		r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
+ 
+diff --git a/backend/internal/handler/toggle_state_handler.go b/backend/internal/handler/toggle_state_handler.go
+new file mode 100644
+index 0000000..a4e5ed7
+--- /dev/null
++++ b/backend/internal/handler/toggle_state_handler.go
+@@ -0,0 +1,125 @@
++package handler
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++
++	"github.com/alwaysking/akmdlibrary/internal/middleware"
++	"github.com/alwaysking/akmdlibrary/internal/service"
++	"github.com/go-chi/chi/v5"
++)
++
++type ToggleStateHandler struct {
++	toggleService   *service.ToggleStateService
++	pageService     *service.PageService
++	databaseService *service.DatabaseService
++	spaceService    *service.SpaceService
++}
++
++func NewToggleStateHandler(
++	toggleService *service.ToggleStateService,
++	pageService *service.PageService,
++	databaseService *service.DatabaseService,
++	spaceService *service.SpaceService,
++) *ToggleStateHandler {
++	return &ToggleStateHandler{
++		toggleService:   toggleService,
++		pageService:     pageService,
++		databaseService: databaseService,
++		spaceService:    spaceService,
++	}
++}
++
++func (h *ToggleStateHandler) checkSpacePageAccess(w http.ResponseWriter, r *http.Request) (string, bool) {
++	slug := chi.URLParam(r, "slug")
++	userID := middleware.GetUserID(r)
++	space, err := h.spaceService.GetBySlug(slug)
++	if err != nil {
++		http.Error(w, "Space not found", http.StatusNotFound)
++		return "", false
++	}
++	if !h.spaceService.IsSpaceMember(space.ID, userID) {
++		http.Error(w, "Access denied", http.StatusForbidden)
++		return "", false
++	}
++
++	pageID := chi.URLParam(r, "id")
++	if pageID == "" || len(pageID) > 300 {
++		http.Error(w, "Invalid page id", http.StatusBadRequest)
++		return "", false
++	}
++	if parts := strings.SplitN(pageID, ":", 2); len(parts) == 2 {
++		if _, err := h.databaseService.GetRow(slug, parts[0], parts[1]); err != nil {
++			http.Error(w, "Database row not found", http.StatusNotFound)
++			return "", false
++		}
++	} else {
++		repo, err := h.pageService.GetRepo(slug)
++		if err != nil {
++			http.Error(w, "Space not found", http.StatusNotFound)
++			return "", false
++		}
++		if _, err := repo.GetByID(pageID); err != nil {
++			http.Error(w, "Page not found", http.StatusNotFound)
++			return "", false
++		}
++	}
++	return pageID, true
++}
++
++func (h *ToggleStateHandler) List(w http.ResponseWriter, r *http.Request) {
++	pageID, ok := h.checkSpacePageAccess(w, r)
++	if !ok {
++		return
++	}
++	userID := middleware.GetUserID(r)
++	states, err := h.toggleService.List(userID, pageID)
++	if err != nil {
++		http.Error(w, "Failed to load toggle states", http.StatusInternalServerError)
++		return
++	}
++
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(states)
++}
++
++func (h *ToggleStateHandler) Update(w http.ResponseWriter, r *http.Request) {
++	pageID, ok := h.checkSpacePageAccess(w, r)
++	if !ok {
++		return
++	}
++
++	blockID := strings.TrimSpace(chi.URLParam(r, "blockId"))
++	if blockID == "" || len(blockID) > 200 {
++		http.Error(w, "Invalid block id", http.StatusBadRequest)
++		return
++	}
++	slug := chi.URLParam(r, "slug")
++	if !strings.Contains(pageID, ":") {
++		repo, err := h.pageService.GetRepo(slug)
++		if err != nil {
++			http.Error(w, "Space not found", http.StatusNotFound)
++			return
++		}
++		if _, err := repo.GetByID(pageID); err != nil {
++			http.Error(w, "Page not found", http.StatusNotFound)
++			return
++		}
++	}
++
++	var req struct {
++		Expanded *bool `json:"expanded"`
++	}
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Expanded == nil {
++		http.Error(w, "Invalid request body", http.StatusBadRequest)
++		return
++	}
++
++	userID := middleware.GetUserID(r)
++	if err := h.toggleService.Update(userID, pageID, blockID, *req.Expanded); err != nil {
++		http.Error(w, "Failed to update toggle state", http.StatusInternalServerError)
++		return
++	}
++	w.WriteHeader(http.StatusNoContent)
++}
+diff --git a/backend/internal/repository/db.go b/backend/internal/repository/db.go
+index 025e6e8..fa95e9e 100644
+--- a/backend/internal/repository/db.go
++++ b/backend/internal/repository/db.go
+@@ -112,6 +112,18 @@ func (db *DB) migrate() error {
+ 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+ 			UNIQUE(user_id, space_slug)
+ 		)`,
++		// No FK to pages: soft-delete removes the pages cache row but keeps the
++		// file/frontmatter page ID so restore can reconnect per-user toggle state.
++		`CREATE TABLE IF NOT EXISTS user_toggle_states (
++			user_id INTEGER NOT NULL,
++			page_id TEXT NOT NULL,
++			block_id TEXT NOT NULL,
++			expanded BOOLEAN NOT NULL DEFAULT 1,
++			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
++			PRIMARY KEY (user_id, page_id, block_id),
++			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
++		)`,
++		`CREATE INDEX IF NOT EXISTS idx_user_toggle_states_page_id ON user_toggle_states(page_id)`,
+ 		`CREATE TABLE IF NOT EXISTS site_settings (
+ 			key TEXT PRIMARY KEY,
+ 			value TEXT NOT NULL,
+diff --git a/backend/internal/repository/toggle_state_repo.go b/backend/internal/repository/toggle_state_repo.go
+new file mode 100644
+index 0000000..ac6cafb
+--- /dev/null
++++ b/backend/internal/repository/toggle_state_repo.go
+@@ -0,0 +1,81 @@
++package repository
++
++import (
++	"fmt"
++	"strings"
++)
++
++type ToggleStateRepository struct {
++	db *DB
++}
++
++func NewToggleStateRepository(db *DB) *ToggleStateRepository {
++	return &ToggleStateRepository{db: db}
++}
++
++func (r *ToggleStateRepository) ListByUserAndPage(userID int, pageID string) (map[string]bool, error) {
++	rows, err := r.db.Query(
++		`SELECT block_id, expanded FROM user_toggle_states WHERE user_id = ? AND page_id = ?`,
++		userID,
++		pageID,
++	)
++	if err != nil {
++		return nil, fmt.Errorf("failed to list toggle states: %w", err)
++	}
++	defer rows.Close()
++
++	states := make(map[string]bool)
++	for rows.Next() {
++		var blockID string
++		var expanded bool
++		if err := rows.Scan(&blockID, &expanded); err != nil {
++			return nil, fmt.Errorf("failed to scan toggle state: %w", err)
++		}
++		states[blockID] = expanded
++	}
++	if err := rows.Err(); err != nil {
++		return nil, fmt.Errorf("failed to iterate toggle states: %w", err)
++	}
++	return states, nil
++}
++
++func (r *ToggleStateRepository) Upsert(userID int, pageID, blockID string, expanded bool) error {
++	_, err := r.db.Exec(`
++		INSERT INTO user_toggle_states (user_id, page_id, block_id, expanded, updated_at)
++		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
++		ON CONFLICT(user_id, page_id, block_id) DO UPDATE SET
++			expanded = excluded.expanded,
++			updated_at = CURRENT_TIMESTAMP
++	`, userID, pageID, blockID, expanded)
++	if err != nil {
++		return fmt.Errorf("failed to upsert toggle state: %w", err)
++	}
++	return nil
++}
++
++func (r *ToggleStateRepository) DeleteByPageIDs(pageIDs []string) error {
++	if len(pageIDs) == 0 {
++		return nil
++	}
++
++	const chunkSize = 500
++	for start := 0; start < len(pageIDs); start += chunkSize {
++		end := start + chunkSize
++		if end > len(pageIDs) {
++			end = len(pageIDs)
++		}
++		chunk := pageIDs[start:end]
++		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
++		args := make([]interface{}, len(chunk))
++		for i, pageID := range chunk {
++			args[i] = pageID
++		}
++		if _, err := r.db.Exec(
++			fmt.Sprintf(`DELETE FROM user_toggle_states WHERE page_id IN (%s)`, placeholders),
++			args...,
++		); err != nil {
++			return fmt.Errorf("failed to delete toggle states by page: %w", err)
++		}
++	}
++	return nil
++}
+diff --git a/backend/internal/service/database_service.go b/backend/internal/service/database_service.go
+index 9bc0d56..289dcbf 100644
+--- a/backend/internal/service/database_service.go
++++ b/backend/internal/service/database_service.go
+@@ -12,6 +12,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/model"
++	"github.com/alwaysking/akmdlibrary/internal/repository"
+ 	"github.com/alwaysking/akmdlibrary/pkg/databasecsv"
+ 	"github.com/alwaysking/akmdlibrary/pkg/filesystem"
+ 	"github.com/alwaysking/akmdlibrary/pkg/frontmatter"
+@@ -25,9 +26,10 @@ var validDatabaseColumnTypes = map[string]bool{
+ }
+ 
+ type DatabaseService struct {
+-	docsDir string
+-	dbLocks sync.Map
+-	gitSync *GitSyncWorker
++	docsDir         string
++	dbLocks         sync.Map
++	gitSync         *GitSyncWorker
++	toggleStateRepo *repository.ToggleStateRepository
+ }
+ 
+ func NewDatabaseService(docsDir string) *DatabaseService {
+@@ -36,6 +38,10 @@ func NewDatabaseService(docsDir string) *DatabaseService {
+ 
+ func (s *DatabaseService) SetGitSyncWorker(w *GitSyncWorker) { s.gitSync = w }
+ 
++func (s *DatabaseService) SetToggleStateRepository(repo *repository.ToggleStateRepository) {
++	s.toggleStateRepo = repo
++}
++
+ func (s *DatabaseService) markGitDirty(spaceSlug string) {
+ 	if s.gitSync != nil && spaceSlug != "" {
+ 		s.gitSync.MarkDirty(spaceSlug)
+@@ -228,6 +234,15 @@ func (s *DatabaseService) Delete(spaceSlug, dbID string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	dbPath := filepath.Join(root, dir)
++	pageIDs := collectPageIDsFromMarkdownTree(dbPath)
++	if table, readErr := databasecsv.Read(filepath.Join(dbPath, "data.csv")); readErr == nil {
++		for _, row := range table.Rows {
++			if rowID := strings.TrimSpace(row["uuid"]); rowID != "" {
++				pageIDs = append(pageIDs, cfg.ID+":"+rowID)
++			}
++		}
++	}
+ 	keys := []string{s.lockKey(spaceSlug, dir)}
+ 	targets, _ := s.relationTargetDirs(spaceSlug, cfg)
+ 	for _, target := range targets {
+@@ -238,9 +253,14 @@ func (s *DatabaseService) Delete(spaceSlug, dbID string) error {
+ 	for _, target := range targets {
+ 		_ = s.removeLinkedColumn(spaceSlug, target, cfg.ID)
+ 	}
+-	if err := os.RemoveAll(filepath.Join(root, dir)); err != nil {
++	if err := os.RemoveAll(dbPath); err != nil {
+ 		return err
+ 	}
++	if s.toggleStateRepo != nil {
++		if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
++			return err
++		}
++	}
+ 	s.markGitDirty(spaceSlug)
+ 	return nil
+ }
+@@ -656,10 +676,17 @@ func (s *DatabaseService) removeRow(spaceSlug, dbID, rowID string, toTrash bool)
+ 		return err
+ 	}
+ 	pagePath := filepath.Join(dbDir, "subpages", rowID+".md")
++	pageIDs := collectPageIDsFromMarkdownTree(pagePath)
++	pageIDs = append(pageIDs, cfg.ID+":"+rowID)
+ 	_ = os.Remove(pagePath)
+ 	if !toTrash {
+ 		// 进回收站时子页面目录已随行一起挪进 .trash；永久删除则连带子页面一起删掉
+ 		_ = os.RemoveAll(strings.TrimSuffix(pagePath, ".md"))
++		if s.toggleStateRepo != nil {
++			if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
++				return err
++			}
++		}
+ 	}
+ 	_ = s.rebuildAllLinked(spaceSlug)
+ 	s.markGitDirty(spaceSlug)
+diff --git a/backend/internal/service/page_service.go b/backend/internal/service/page_service.go
+index 1508af1..f4cfc7f 100644
+--- a/backend/internal/service/page_service.go
++++ b/backend/internal/service/page_service.go
+@@ -41,6 +41,7 @@ type PageService struct {
+ 	gitSync *GitSyncWorker
+ 
+ 	databaseTrashRestorer func(spaceSlug, trashRelPath string, trash frontmatter.DatabaseTrashData, spaceID int) (*model.Page, error)
++	toggleStateRepo       *repository.ToggleStateRepository
+ }
+ 
+ // lockPage returns a deferred-call that unlocks the per-page mutex.
+@@ -66,6 +67,10 @@ func (s *PageService) SetDatabaseTrashRestorer(restorer func(spaceSlug, trashRel
+ 	s.databaseTrashRestorer = restorer
+ }
+ 
++func (s *PageService) SetToggleStateRepository(repo *repository.ToggleStateRepository) {
++	s.toggleStateRepo = repo
++}
++
+ // markGitDirty notifies the auto-commit worker (if configured) that this space
+ // has pending writes. Non-blocking and best-effort.
+ func (s *PageService) markGitDirty(spaceSlug string) {
+@@ -1462,6 +1467,13 @@ func (s *PageService) PermanentDelete(spaceSlug string, trashRelPath string) err
+ 	if err != nil {
+ 		return err
+ 	}
++	pageIDs := collectPageIDsFromMarkdownTree(trashAbsPath)
++	if raw, readErr := os.ReadFile(trashAbsPath); readErr == nil {
++		fm, _, _ := frontmatter.Parse(raw)
++		if fm.DatabaseTrash != nil && fm.DatabaseTrash.DatabaseID != "" && fm.DatabaseTrash.RowID != "" {
++			pageIDs = append(pageIDs, fm.DatabaseTrash.DatabaseID+":"+fm.DatabaseTrash.RowID)
++		}
++	}
+ 	if err := os.Remove(trashAbsPath); err != nil && !os.IsNotExist(err) {
+ 		return fmt.Errorf("failed to delete: %w", err)
+ 	}
+@@ -1469,6 +1481,11 @@ func (s *PageService) PermanentDelete(spaceSlug string, trashRelPath string) err
+ 	if _, err := os.Stat(trashChildDir); err == nil {
+ 		os.RemoveAll(trashChildDir)
+ 	}
++	if s.toggleStateRepo != nil {
++		if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
++			return err
++		}
++	}
+ 	return nil
+ }
+ 
+diff --git a/backend/internal/service/toggle_state_cleanup.go b/backend/internal/service/toggle_state_cleanup.go
+new file mode 100644
+index 0000000..46d29e5
+--- /dev/null
++++ b/backend/internal/service/toggle_state_cleanup.go
+@@ -0,0 +1,59 @@
++package service
++
++import (
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++
++	"github.com/alwaysking/akmdlibrary/pkg/frontmatter"
++)
++
++// collectPageIDsFromMarkdownTree returns every page UUID stored in a markdown
++// file and its sibling child directory. It is used only when content is
++// permanently removed, after the soft-delete/restore lifecycle is over.
++func collectPageIDsFromMarkdownTree(rootPath string) []string {
++	seen := make(map[string]struct{})
++	addFile := func(path string) {
++		if strings.ToLower(filepath.Ext(path)) != ".md" {
++			return
++		}
++		raw, err := os.ReadFile(path)
++		if err != nil {
++			return
++		}
++		fm, _, _ := frontmatter.Parse(raw)
++		if fm.ID != "" {
++			seen[fm.ID] = struct{}{}
++		}
++	}
++	addDir := func(dir string) {
++		_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
++			if err != nil {
++				return nil
++			}
++			if !entry.IsDir() {
++				addFile(path)
++			}
++			return nil
++		})
++	}
++
++	info, err := os.Stat(rootPath)
++	if err == nil && info.IsDir() {
++		addDir(rootPath)
++	} else {
++		addFile(rootPath)
++		childDir := strings.TrimSuffix(rootPath, ".md")
++		if childInfo, childErr := os.Stat(childDir); childErr == nil && childInfo.IsDir() {
++			addDir(childDir)
++		}
++	}
++
++	pageIDs := make([]string, 0, len(seen))
++	for pageID := range seen {
++		pageIDs = append(pageIDs, pageID)
++	}
++	sort.Strings(pageIDs)
++	return pageIDs
++}
+diff --git a/backend/internal/service/toggle_state_service.go b/backend/internal/service/toggle_state_service.go
+new file mode 100644
+index 0000000..4330284
+--- /dev/null
++++ b/backend/internal/service/toggle_state_service.go
+@@ -0,0 +1,19 @@
++package service
++
++import "github.com/alwaysking/akmdlibrary/internal/repository"
++
++type ToggleStateService struct {
++	repo *repository.ToggleStateRepository
++}
++
++func NewToggleStateService(repo *repository.ToggleStateRepository) *ToggleStateService {
++	return &ToggleStateService{repo: repo}
++}
++
++func (s *ToggleStateService) List(userID int, pageID string) (map[string]bool, error) {
++	return s.repo.ListByUserAndPage(userID, pageID)
++}
++
++func (s *ToggleStateService) Update(userID int, pageID, blockID string, expanded bool) error {
++	return s.repo.Upsert(userID, pageID, blockID, expanded)
++}
+diff --git a/docs/FORMATS.md b/docs/FORMATS.md
+index bc85c26..383e6ec 100644
+--- a/docs/FORMATS.md
++++ b/docs/FORMATS.md
+@@ -222,7 +222,7 @@ function hello() {
+ ### 折叠标题 `<toggle-h>`
+ 
+ ```markdown
+-<toggle-h level="2" expanded="1">
++<toggle-h id="akb_xxx" level="2">
+ <title>标题文本</title>
+ <content>
+ 子内容（任意块）
+@@ -231,7 +231,8 @@ function hello() {
+ ```
+ 
+ - `level` 取值 1–4，对应 H1–H4 级别的折叠标题。
+-- `expanded` 可选，`1` 表示展开，`0` 表示合拢；保存时会记录当前界面状态。
++- `id` 是该 toggle 的稳定 block id，用于关联用户级展开/折叠旁路状态。
++- 展开/折叠状态不写入 Markdown，按用户保存在服务端。
+ - `<title>` 必填，支持行内格式。
+ - `<content>` 必填（可空），内部递归嵌套任意块。
+ - 支持嵌套：`<content>` 内可再放 `<toggle-h>`。
+@@ -239,7 +240,7 @@ function hello() {
+ ### 折叠列表项 `<toggle-list>`
+ 
+ ```markdown
+-<toggle-list expanded="0">
++<toggle-list id="akb_yyy">
+ <title>列表项标题</title>
+ <content>
+ - 子项 1
+@@ -249,9 +250,10 @@ function hello() {
+ ```
+ 
+ - 没有 level 属性。
++- `id` 为该 toggle 的稳定 block id。
+ - 其余规则同 `<toggle-h>`。
+ 
+-注意：标签必须**独占一行**（解析器按行匹配），如 `<toggle-h level="2">` 不能与下面的 `<title>` 写在同一行。
++注意：标签必须**独占一行**（解析器按行匹配），如 `<toggle-h id="akb_xxx" level="2">` 不能与下面的 `<title>` 写在同一行。
+ 
+ ---
+ 
+@@ -572,7 +574,7 @@ MD 文件中**连续空行**会被解析器视为段落分隔（即"没有段落
+ <indent>
+ 子段落 1
+ 子段落 2
+-<toggle-h level="3">
++<toggle-h id="akb_zzz" level="3">
+ <title>缩进里的折叠块</title>
+ <content>
+ 折叠内容
+@@ -631,8 +633,8 @@ MD 文件中**连续空行**会被解析器视为段落分隔（即"没有段落
+ | 标签 | 形式 | 必填属性 | 用途 |
+ |------|------|---------|------|
+ | `<table-block>` | 配对 | — | 包裹表格（pipe 或 JSON） |
+-| `<toggle-h level="N">` | 配对 | `level` | 折叠标题 |
+-| `<toggle-list>` | 配对 | — | 折叠列表项 |
++| `<toggle-h id="..." level="N">` | 配对 | `id`、`level` | 折叠标题 |
++| `<toggle-list id="...">` | 配对 | `id` | 折叠列表项 |
+ | `<indent>` | 配对 | — | 子块缩进容器 |
+ | `<column-list ratios="...">` | 配对 | — | 多列容器 |
+ | `<column ratio="N">` | 配对 | — | 单列 |
+diff --git a/frontend/src/api/toggleStates.ts b/frontend/src/api/toggleStates.ts
+new file mode 100644
+index 0000000..fc8a6d4
+--- /dev/null
++++ b/frontend/src/api/toggleStates.ts
+@@ -0,0 +1,26 @@
++import apiClient from './client';
++
++export type ToggleStateMap = Record<string, boolean>;
++
++export const toggleStatesApi = {
++  list: async (spaceSlug: string, pageId: string): Promise<ToggleStateMap> => {
++    const response = await apiClient.get<ToggleStateMap>(
++      `/spaces/${spaceSlug}/pages/${pageId}/toggle-states`,
++      { timeout: 3000 },
++    );
++    return response.data || {};
++  },
++
++  update: async (
++    spaceSlug: string,
++    pageId: string,
++    blockId: string,
++    expanded: boolean,
++  ): Promise<void> => {
++    await apiClient.put(
++      `/spaces/${spaceSlug}/pages/${pageId}/toggle-states/${encodeURIComponent(blockId)}`,
++      { expanded },
++      { timeout: 5000 },
++    );
++  },
++};
+diff --git a/frontend/src/components/Editor/BlockNoteComponents.tsx b/frontend/src/components/Editor/BlockNoteComponents.tsx
+index 1c42888..9940e33 100644
+--- a/frontend/src/components/Editor/BlockNoteComponents.tsx
++++ b/frontend/src/components/Editor/BlockNoteComponents.tsx
+@@ -26,6 +26,7 @@ import { parseDatabaseMarkdown } from './database/viewConfig';
+ import { personalApi } from '../../api/personal';
+ import { usePersonalStore } from '../../stores/personalStore';
+ import { getEditorPageContext } from './EditorPageContext';
++import { moveToggleState } from './toggleStateStore';
+ 
+ // ==================== Menu Context ====================
+ interface MenuContextValue {
+@@ -1954,6 +1955,7 @@ function setPermanentBlockAnchorId(editor: any, blockId: string): string | null
+     { ...blockInfo.node.attrs, id: anchorId },
+     blockInfo.node.marks,
+   );
++  moveToggleState(editor, blockId, anchorId);
+   pmView.dispatch(tr);
+   return anchorId;
+ }
+diff --git a/frontend/src/components/Editor/ControlledToggleBlocks.ts b/frontend/src/components/Editor/ControlledToggleBlocks.ts
+index a5ec9fb..59d6a0d 100644
+--- a/frontend/src/components/Editor/ControlledToggleBlocks.ts
++++ b/frontend/src/components/Editor/ControlledToggleBlocks.ts
+@@ -1,32 +1,19 @@
+ import { defaultBlockSpecs, createToggleWrapper, wrapInBlockStructure } from '@blocknote/core';
++import { getToggleExpanded, setToggleExpanded } from './toggleStateStore';
+ 
+ /**
+- * 受控 toggle 块：把"展开/折叠"从视图旁路（DOM 属性 + localStorage + 按索引传数组）
+- * 变成真正的 block 属性（props.expanded），随文档序列化/反序列化。
++ * 受控 toggle 块：展开/折叠状态存放在用户级旁路 store 中，不进入 BlockNote
++ * 文档，也不进入 Markdown。block.id 作为服务端状态 key。
+  *
+  * 覆盖 defaultBlockSpecs 的 heading / toggleListItem，其余行为保持原样：
+- * - propSchema 追加 expanded（默认 true）
+  * - render 仍用 BlockNote 的 createToggleWrapper（DOM 结构、CSS、data-show-children
+- *   属性完全不变），只替换 toggledState 的读写来源：
+- *     get  → block.props.expanded
+- *     set  → editor.updateBlock（文档事务，可撤销、触发自动保存）
+- *
+- * set 走 queueMicrotask：createToggleWrapper 的 onChange 回调在事务派发期间同步触发，
+- * 直接嵌套 updateBlock 会撞上 ProseMirror 的 dispatch；延迟到微任务再执行。
+- * 点击折叠时 createToggleWrapper 已先同步写好 DOM 属性，视觉上无延迟。
++ *   属性完全不变），只替换 toggledState 的读写来源。
+  */
+-function createBlockPropToggledState(editor: any) {
++function createSideChannelToggledState(editor: any) {
+   return {
+-    get: (block: any) => block?.props?.expanded !== false,
++    get: (block: any) => getToggleExpanded(editor, block.id),
+     set: (block: any, isToggled: boolean) => {
+-      queueMicrotask(() => {
+-        try {
+-          editor.updateBlock(block, { props: { expanded: isToggled } } as any);
+-        } catch (err) {
+-          // 块可能在微任务执行前已被删除，忽略即可
+-          console.error('[ControlledToggle] update expanded failed', err);
+-        }
+-      });
++      setToggleExpanded(editor, block.id, isToggled);
+     },
+   };
+ }
+@@ -34,31 +21,14 @@ function createBlockPropToggledState(editor: any) {
+ const defaultHeadingSpec: any = defaultBlockSpecs.heading as any;
+ const defaultToggleListItemSpec: any = defaultBlockSpecs.toggleListItem as any;
+ 
+-// 扩展后的 propSchema：追加 expanded（默认 true），config 与 render 共用
+-const headingPropSchema = {
+-  ...defaultHeadingSpec.config.propSchema,
+-  expanded: { default: true },
+-};
+-const toggleListItemPropSchema = {
+-  ...defaultToggleListItemSpec.config.propSchema,
+-  expanded: { default: true },
+-};
+-
+-// 折叠标题：展开状态跟随 block.props.expanded
++// 折叠标题：展开状态跟随用户级旁路 store
+ export const ControlledHeadingBlockSpec: any = {
+   ...defaultHeadingSpec,
+-  config: {
+-    ...defaultHeadingSpec.config,
+-    propSchema: headingPropSchema,
+-  },
+   implementation: {
+     ...defaultHeadingSpec.implementation,
+-    // 必须丢弃原 node：BlockNoteSchema 会复用 implementation.node（其 attrs 来自
+-    // 旧 propSchema），置空后才会按扩展后的 propSchema 重建，expanded 才能进文档
+-    node: undefined,
+     render(block: any, editor: any) {
+       const dom = document.createElement(`h${block.props.level}`);
+-      const toggleWrapper = createToggleWrapper(block, editor, dom, createBlockPropToggledState(editor));
++      const toggleWrapper = createToggleWrapper(block, editor, dom, createSideChannelToggledState(editor));
+       // 默认实现的 render 由 createBlockSpec 工厂用 wrapInBlockStructure 包上
+       // .bn-block-content（携带 data-content-type / data-level 等属性），heading
+       // 字号与折叠隐藏 children 的 CSS 都依赖这一层，覆盖 render 时必须补上。
+@@ -66,7 +36,7 @@ export const ControlledHeadingBlockSpec: any = {
+         { ...toggleWrapper, contentDOM: dom },
+         'heading',
+         block.props,
+-        headingPropSchema,
++        defaultHeadingSpec.config.propSchema,
+         false,
+         (this as any).blockContentDOMAttributes,
+       );
+@@ -77,21 +47,16 @@ export const ControlledHeadingBlockSpec: any = {
+ // 折叠列表：同上
+ export const ControlledToggleListItemBlockSpec: any = {
+   ...defaultToggleListItemSpec,
+-  config: {
+-    ...defaultToggleListItemSpec.config,
+-    propSchema: toggleListItemPropSchema,
+-  },
+   implementation: {
+     ...defaultToggleListItemSpec.implementation,
+-    node: undefined,
+     render(block: any, editor: any) {
+       const paragraphEl = document.createElement('p');
+-      const toggleWrapper = createToggleWrapper(block, editor, paragraphEl, createBlockPropToggledState(editor));
++      const toggleWrapper = createToggleWrapper(block, editor, paragraphEl, createSideChannelToggledState(editor));
+       return wrapInBlockStructure(
+         { ...toggleWrapper, contentDOM: paragraphEl },
+         'toggleListItem',
+         block.props,
+-        toggleListItemPropSchema,
++        defaultToggleListItemSpec.config.propSchema,
+         false,
+         (this as any).blockContentDOMAttributes,
+       );
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index 1edb25d..36f0552 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -18,11 +18,12 @@ import {
+ import { getDefaultReactSlashMenuItems } from '@blocknote/react';
+ import { zh } from '@blocknote/core/locales';
+ import '@blocknote/react/style.css';
+-import { markdownToBlocks, blocksToMarkdown } from '../../utils/markdown';
++import { markdownToBlocks, blocksToMarkdown, needsToggleMarkdownMigration } from '../../utils/markdown';
+ import { blockNoteComponents, setBlockSelection, getSelectedBlockIds, normalizeSelectedBlockIds, isDragMenuOpen, setSyntheticDragHandleTarget, GROUP_ORDER, ColorListContent, findBlockDeep, SLASH_MENU_ENGLISH } from './BlockNoteComponents';
+ import { removeBlocksEnhanced } from './blockHelpers';
+ import { PageReferenceBlockSpec } from './PageReferenceBlock';
+ import { ControlledHeadingBlockSpec, ControlledToggleListItemBlockSpec } from './ControlledToggleBlocks';
++import { flushToggleStateSaves, getToggleExpanded, hydratePageToggleStates, setToggleEditorContext } from './toggleStateStore';
+ import { TextSelection, NodeSelection } from '@tiptap/pm/state';
+ import { Plugin, PluginKey } from '@tiptap/pm/state';
+ import { Decoration, DecorationSet } from '@tiptap/pm/view';
+@@ -124,7 +125,7 @@ function createEditorSchema(codeTheme: CodeThemeValue) {
+   return BlockNoteSchema.create({
+     blockSpecs: {
+       ...defaultBlockSpecs,
+-      // 展开状态受控为 block 属性（props.expanded），替代默认的 localStorage 视图旁路
++      // 展开状态存放在用户级旁路 store 中，不进入文档
+       heading: ControlledHeadingBlockSpec,
+       toggleListItem: ControlledToggleListItemBlockSpec,
+       codeBlock: codeBlockSpec as any,
+@@ -584,14 +585,14 @@ function getBlockOuterById(container: HTMLElement, blockId: string): Element | n
+   return container.querySelector(`.bn-block[data-id="${CSS.escape(blockId)}"]`)?.closest('.bn-block-outer') || null;
+ }
+ 
+-function isToggleExpandedInDom(container: HTMLElement, block: any): boolean {
++function isToggleExpandedInDom(container: HTMLElement, block: any, editor: any): boolean {
+   if (!isToggleBlock(block) || !block?.id) return false;
+   const blockOuter = getBlockOuterById(container, block.id as string);
+   const toggleWrapper = blockOuter?.querySelector('.bn-toggle-wrapper');
+   const expandedAttr = toggleWrapper?.getAttribute('data-show-children');
+   if (expandedAttr === 'true') return true;
+   if (expandedAttr === 'false') return false;
+-  return block.props?.expanded !== false;
++  return getToggleExpanded(editor, block.id);
+ }
+ 
+ function isSyncedBlockOuterActive(syncOuter: Element): boolean {
+@@ -2616,6 +2617,29 @@ interface PageEditorProps {
+   codeTheme?: CodeThemeValue;
+ }
+ 
++export function PageEditor(props: PageEditorProps) {
++  const { spaceSlug, pageId } = props.pageIdentity;
++  const [toggleStatesReady, setToggleStatesReady] = useState(false);
++
++  useEffect(() => {
++    let cancelled = false;
++    setToggleStatesReady(false);
++    void hydratePageToggleStates(spaceSlug, pageId).finally(() => {
++      if (!cancelled) setToggleStatesReady(true);
++    });
++    return () => {
++      cancelled = true;
++      void flushToggleStateSaves(pageId);
++    };
++  }, [spaceSlug, pageId]);
++
++  if (!toggleStatesReady) {
++    return <div className="min-h-[80px]" aria-busy="true" />;
++  }
++
++  return <PageEditorContent key={`${spaceSlug}:${pageId}`} {...props} />;
++}
++
+ type FileUploadVisualState = {
+   progress: number;
+   status: 'uploading' | 'error';
+@@ -2632,7 +2656,7 @@ const IMAGE_TOOLBAR_ICONS = {
+   replace: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 10.5L5 13l2.5-2.5"/><path d="M5 3v10"/><path d="M13.5 5.5L11 3 8.5 5.5"/><path d="M11 13V3"/></svg>`,
+ };
+ 
+-export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncStatusChange, registerMarkdownGetter, disableMirror = false, readOnly = false, codeTheme }: PageEditorProps) {
++function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncStatusChange, registerMarkdownGetter, disableMirror = false, readOnly = false, codeTheme }: PageEditorProps) {
+   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
+   const immediateSyncInFlightRef = useRef<Promise<void> | null>(null);
+   const immediateSyncQueuedRef = useRef(false);
+@@ -2676,6 +2700,10 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
+   const resolvedCodeTheme = normalizeCodeTheme(codeTheme);
+   const schema = useMemo(() => createEditorSchema(resolvedCodeTheme), [resolvedCodeTheme]);
+   const initialBlocks = useMemo(() => markdownToBlocks(initialContent) as any[], [initialContent]);
++  const toggleMigrationNeeded = useMemo(
++    () => needsToggleMarkdownMigration(initialContent),
++    [initialContent],
++  );
+ 
+   // eslint-disable-next-line @typescript-eslint/no-explicit-any
+   const editor = useCreateBlockNote({
+@@ -2691,6 +2719,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
+     },
+     _tiptapOptions: { extensions: [CustomTabIndent, CustomInputRules, NumberedListIndexFix, InternalLinkBadge, TableCellHighlight, TableHeaderIndicators, ColumnDropPlugin, FindReplaceExtension] },
+   } as any);
++  setToggleEditorContext(editor, identityRef.current);
+ 
+   // Wire up the editor ref for ToggleHeadingInputRules
+   useEffect(() => {
+@@ -5298,6 +5327,26 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
+     onSyncStatusChangeRef.current?.('syncing');
+   }, [editor, persistFileContentBlocks, serializeEditorMarkdown]);
+ 
++  // 旧 toggle 的 expanded 属性和 block anchor 只做一次迁移：补稳定 id，
++  // 之后展开状态只走用户级旁路接口，不再改动正文。
++  useEffect(() => {
++    if (!toggleMigrationNeeded || readOnly) return;
++    hasChangesRef.current = true;
++    onSyncStatusChangeRef.current?.('unsaved');
++
++    if (disableMirrorRef.current) return;
++    const timer = setTimeout(() => {
++      void triggerMirror()
++        .then(() => flushSync())
++        .catch((err) => {
++          hasChangesRef.current = true;
++          onSyncStatusChangeRef.current?.('unsaved');
++          console.error('[PageEditor] Toggle markdown migration failed:', err);
++        });
++    }, 0);
++    return () => clearTimeout(timer);
++  }, [readOnly, toggleMigrationNeeded, triggerMirror]);
++
+   // Cmd+S / Ctrl+S: immediate mirror + flush sync
+   useEffect(() => {
+     if (readOnly) return;
+@@ -6202,7 +6251,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
+           currentBlock &&
+           selection?.empty &&
+           isToggleBlock(currentBlock) &&
+-          isToggleExpandedInDom(container, currentBlock)
++          isToggleExpandedInDom(container, currentBlock, editor)
+         ) {
+           e.preventDefault();
+           e.stopImmediatePropagation();
+@@ -6234,7 +6283,7 @@ export function PageEditor({ initialContent, pageIdentity, pageContext, onSyncSt
+           currentBlock &&
+           selection?.empty &&
+           isToggleBlock(currentBlock) &&
+-          !isToggleExpandedInDom(container, currentBlock)
++          !isToggleExpandedInDom(container, currentBlock, editor)
+         ) {
+           e.preventDefault();
+           e.stopImmediatePropagation();
+diff --git a/frontend/src/components/Editor/toggleStateStore.ts b/frontend/src/components/Editor/toggleStateStore.ts
+new file mode 100644
+index 0000000..c74ecf5
+--- /dev/null
++++ b/frontend/src/components/Editor/toggleStateStore.ts
+@@ -0,0 +1,165 @@
++import { toggleStatesApi } from '../../api/toggleStates';
++
++type ToggleEditorContext = {
++  spaceSlug: string;
++  pageId: string;
++};
++
++type PendingSave = {
++  context: ToggleEditorContext;
++  blockId: string;
++  expanded: boolean;
++  timer: ReturnType<typeof setTimeout> | null;
++  saving: boolean;
++};
++
++const SAVE_DELAY = 200;
++const RETRY_DELAY = 2000;
++
++const editorContexts = new WeakMap<object, ToggleEditorContext>();
++const pageStates = new Map<string, Map<string, boolean>>();
++const pendingSaves = new Map<string, PendingSave>();
++
++function pendingKey(pageId: string, blockId: string) {
++  return `${pageId}\u0000${blockId}`;
++}
++
++function getPageStateMap(pageId: string) {
++  let states = pageStates.get(pageId);
++  if (!states) {
++    states = new Map<string, boolean>();
++    pageStates.set(pageId, states);
++  }
++  return states;
++}
++
++export function setToggleEditorContext(editor: object, context: ToggleEditorContext) {
++  editorContexts.set(editor, context);
++}
++
++export function getToggleExpanded(editor: object, blockId: string): boolean {
++  const context = editorContexts.get(editor);
++  if (!context) return true;
++  return getPageStateMap(context.pageId).get(blockId) ?? true;
++}
++
++export async function hydratePageToggleStates(spaceSlug: string, pageId: string): Promise<void> {
++  try {
++    const states = await toggleStatesApi.list(spaceSlug, pageId);
++    const next = new Map<string, boolean>(Object.entries(states));
++    for (const pending of pendingSaves.values()) {
++      if (pending.context.pageId === pageId) {
++        next.set(pending.blockId, pending.expanded);
++      }
++    }
++    pageStates.set(pageId, next);
++  } catch (err) {
++    console.error('[ToggleState] Failed to load toggle states:', err);
++    pageStates.set(pageId, new Map());
++  }
++}
++
++function scheduleSave(
++  context: ToggleEditorContext,
++  blockId: string,
++  expanded: boolean,
++  delay = SAVE_DELAY,
++) {
++  const key = pendingKey(context.pageId, blockId);
++  let pending = pendingSaves.get(key);
++  if (!pending) {
++    pending = {
++      context,
++      blockId,
++      expanded,
++      timer: null,
++      saving: false,
++    };
++    pendingSaves.set(key, pending);
++  }
++
++  pending.context = context;
++  pending.expanded = expanded;
++  if (pending.timer) clearTimeout(pending.timer);
++  if (!pending.saving) {
++    pending.timer = setTimeout(() => {
++      pending!.timer = null;
++      void flushPendingSave(key);
++    }, delay);
++  }
++}
++
++async function flushPendingSave(key: string): Promise<void> {
++  const pending = pendingSaves.get(key);
++  if (!pending || pending.saving) return;
++
++  if (pending.timer) {
++    clearTimeout(pending.timer);
++    pending.timer = null;
++  }
++
++  const sentExpanded = pending.expanded;
++  pending.saving = true;
++  let needsFollowUp = false;
++  let followUpDelay = 0;
++  try {
++    await toggleStatesApi.update(
++      pending.context.spaceSlug,
++      pending.context.pageId,
++      pending.blockId,
++      sentExpanded,
++    );
++    if (pendingSaves.get(key) !== pending) return;
++    if (pending.expanded !== sentExpanded) {
++      needsFollowUp = true;
++      return;
++    }
++    pendingSaves.delete(key);
++  } catch (err) {
++    console.error('[ToggleState] Failed to save toggle state:', err);
++    if (pendingSaves.get(key) === pending) {
++      const status = (err as any)?.response?.status;
++      if (typeof status === 'number' && status >= 400 && status < 500) {
++        pendingSaves.delete(key);
++      } else {
++        needsFollowUp = true;
++        followUpDelay = RETRY_DELAY;
++      }
++    }
++  } finally {
++    if (pendingSaves.get(key) === pending) {
++      pending.saving = false;
++      if (needsFollowUp) {
++        scheduleSave(pending.context, pending.blockId, pending.expanded, followUpDelay);
++      }
++    }
++  }
++}
++
++export function setToggleExpanded(editor: object, blockId: string, expanded: boolean) {
++  const context = editorContexts.get(editor);
++  if (!context) return;
++
++  const states = getPageStateMap(context.pageId);
++  if (states.get(blockId) === expanded) return;
++  states.set(blockId, expanded);
++  scheduleSave(context, blockId, expanded);
++}
++
++export function moveToggleState(editor: object, oldBlockId: string, newBlockId: string) {
++  const context = editorContexts.get(editor);
++  if (!context || oldBlockId === newBlockId) return;
++
++  const states = getPageStateMap(context.pageId);
++  const expanded = states.get(oldBlockId);
++  if (expanded === undefined) return;
++  states.set(newBlockId, expanded);
++  scheduleSave(context, newBlockId, expanded);
++}
++
++export async function flushToggleStateSaves(pageId?: string): Promise<void> {
++  const keys = Array.from(pendingSaves.entries())
++    .filter(([, pending]) => !pageId || pending.context.pageId === pageId)
++    .map(([key]) => key);
++  await Promise.all(keys.map((key) => flushPendingSave(key)));
++}
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index afd1266..e643a31 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -30,6 +30,34 @@ function isBlockAnchorId(id: any): id is string {
+   return typeof id === 'string' && id.startsWith(BLOCK_ANCHOR_PREFIX);
+ }
+ 
++export function createToggleBlockId(): string {
++  const randomId = globalThis.crypto?.randomUUID?.()
++    || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
++  return `${BLOCK_ANCHOR_PREFIX}${randomId.replace(/-/g, '')}`;
++}
++
++export function needsToggleMarkdownMigration(markdown: string): boolean {
++  let previousLineWasAnchor = false;
++  for (const line of markdown.split('\n')) {
++    const trimmed = line.trim();
++    if (BLOCK_ANCHOR_COMMENT_RE.test(trimmed)) {
++      previousLineWasAnchor = true;
++      continue;
++    }
++    if (!trimmed) continue;
++
++    const toggleOpenMatch = trimmed.match(/^<(toggle-h|toggle-list)([^>]*)>$/);
++    if (toggleOpenMatch) {
++      const attrs = parseTagAttributes(toggleOpenMatch[2]);
++      if (!attrs.id || attrs.expanded !== undefined || previousLineWasAnchor) {
++        return true;
++      }
++    }
++    previousLineWasAnchor = false;
++  }
++  return false;
++}
++
+ /**
+  * Parse markdown and convert to BlockNote blocks
+  */
+@@ -132,13 +160,12 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+         const attrMap = parseTagAttributes(attrs);
+         const levelMatch = attrs.match(/level="(\d+)"/);
+         const level = levelMatch ? parseInt(levelMatch[1]) : 1;
+-        const expanded = parseToggleExpandedAttribute(attrMap.expanded);
+         const block: any = {
++          id: attrMap.id || pendingAnchorId || createToggleBlockId(),
+           type: 'heading',
+           props: {
+             level,
+             isToggleable: true,
+-            ...(expanded === undefined ? {} : { expanded }),
+           },
+           content: parseInlineFormatting(titleText),
+         };
+@@ -149,10 +176,10 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+       } else {
+         // toggle-list
+         const attrMap = parseTagAttributes(attrs);
+-        const expanded = parseToggleExpandedAttribute(attrMap.expanded);
+         const block: any = {
++          id: attrMap.id || pendingAnchorId || createToggleBlockId(),
+           type: 'toggleListItem',
+-          props: expanded === undefined ? {} : { expanded },
++          props: {},
+           content: parseInlineFormatting(titleText),
+         };
+         if (contentText.trim()) {
+@@ -871,19 +898,6 @@ function parseTagAttributes(attrText: string): Record<string, string> {
+   return attrs;
+ }
+ 
+-function parseToggleExpandedAttribute(value: string | undefined): boolean | undefined {
+-  if (value === undefined) return undefined;
+-  const normalized = String(value).trim().toLowerCase();
+-  if (normalized === '1' || normalized === 'true' || normalized === 'expanded' || normalized === 'open') return true;
+-  if (normalized === '0' || normalized === 'false' || normalized === 'collapsed' || normalized === 'closed') return false;
+-  return undefined;
+-}
+-
+-function serializeToggleExpandedAttribute(expanded: boolean | undefined): string {
+-  if (expanded === undefined) return '';
+-  return ` expanded="${expanded ? '1' : '0'}"`;
+-}
+-
+ function parseSyncedQuoted(text: string): Array<{ pageId: string; syncId: string }> {
+   const quoted: Array<{ pageId: string; syncId: string }> = [];
+   const qRegex = /<q\s+page-id="([^"]+)"\s+sync-id="([^"]+)"\s*\/>/g;
+@@ -1091,7 +1105,9 @@ function serializeBlock(
+   };
+ 
+   const withBlockAnchor = (markdown: string) => {
+-    if (!isBlockAnchorId(block.id) || !markdown) return markdown;
++    const isToggleBlock = block.type === 'toggleListItem'
++      || (block.type === 'heading' && block.props?.isToggleable);
++    if (isToggleBlock || !isBlockAnchorId(block.id) || !markdown) return markdown;
+     return `<!-- ak-block-anchor: id="${escapeHtmlAttribute(block.id)}" -->\n${markdown}`;
+   };
+ 
+@@ -1142,8 +1158,8 @@ function serializeBlock(
+     const childrenMd = block.children?.length
+       ? block.children.map(serializeContainedChild).join('\n')
+       : '';
+-    const expandedAttr = serializeToggleExpandedAttribute(block.props?.expanded);
+-    return finalizeBlock(`<toggle-h level="${level}"${expandedAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-h>`);
++    const idAttr = block.id ? ` id="${escapeHtmlAttribute(block.id)}"` : '';
++    return finalizeBlock(`<toggle-h${idAttr} level="${level}">\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-h>`);
+   }
+ 
+   // Toggle list item
+@@ -1152,8 +1168,8 @@ function serializeBlock(
+     const childrenMd = block.children?.length
+       ? block.children.map(serializeContainedChild).join('\n')
+       : '';
+-    const expandedAttr = serializeToggleExpandedAttribute(block.props?.expanded);
+-    return finalizeBlock(`<toggle-list${expandedAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-list>`);
++    const idAttr = block.id ? ` id="${escapeHtmlAttribute(block.id)}"` : '';
++    return finalizeBlock(`<toggle-list${idAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-list>`);
+   }
+ 
+   // Regular blocks

@@ -101,6 +101,7 @@ func New(cfg Config) (*App, error) {
 	prefRepo := repository.NewPreferenceRepository(db)
 	siteSettingRepo := repository.NewSiteSettingRepository(db)
 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
+	toggleStateRepo := repository.NewToggleStateRepository(db)
 
 	// Initialize services
 	authService := service.NewAuthService(userRepo, cfg.JWTSecret)
@@ -115,6 +116,7 @@ func New(cfg Config) (*App, error) {
 	application.gitSyncWorker = gitSyncWorker
 	pageService := service.NewPageService(docsDir)
 	pageService.SetGitSyncWorker(gitSyncWorker)
+	pageService.SetToggleStateRepository(toggleStateRepo)
 	spaceService := service.NewSpaceService(spaceRepo, memberRepo, pageService, docsDir)
 	spaceService.SetGitSyncWorker(gitSyncWorker)
 	// Inject feature-flag probe so the worker skips spaces with git disabled.
@@ -127,6 +129,7 @@ func New(cfg Config) (*App, error) {
 		return space.ParseFeatureFlags().Git
 	})
 	prefService := service.NewPreferenceService(prefRepo)
+	toggleStateService := service.NewToggleStateService(toggleStateRepo)
 	siteSettingService := service.NewSiteSettingService(siteSettingRepo)
 	// Claude config store
 	claudeConfigStore := claude.NewConfigStore(dataDir, siteSettingRepo)
@@ -138,6 +141,7 @@ func New(cfg Config) (*App, error) {
 	searchService := service.NewSearchService(docsDir)
 	databaseService := service.NewDatabaseService(docsDir)
 	databaseService.SetGitSyncWorker(gitSyncWorker)
+	databaseService.SetToggleStateRepository(toggleStateRepo)
 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
 
@@ -169,6 +173,7 @@ func New(cfg Config) (*App, error) {
 	filesHandler := handler.NewFilesHandler(docsDir, spaceService)
 	syncedBlockHandler := handler.NewSyncedBlockHandler(pageService, spaceService)
 	databaseHandler := handler.NewDatabaseHandler(databaseService, spaceService)
+	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
 
 	// Initialize middleware
 	authMiddleware := middleware.NewAuthMiddleware(authService)
@@ -262,6 +267,8 @@ func New(cfg Config) (*App, error) {
 		r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
 		r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
 		r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
+		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
+		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
 		r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
 

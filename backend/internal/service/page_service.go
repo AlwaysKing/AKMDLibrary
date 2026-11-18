@@ -41,6 +41,7 @@ type PageService struct {
 	gitSync *GitSyncWorker
 
 	databaseTrashRestorer func(spaceSlug, trashRelPath string, trash frontmatter.DatabaseTrashData, spaceID int) (*model.Page, error)
+	toggleStateRepo       *repository.ToggleStateRepository
 }
 
 // lockPage returns a deferred-call that unlocks the per-page mutex.
@@ -64,6 +65,10 @@ func (s *PageService) SetGitSyncWorker(w *GitSyncWorker) {
 
 func (s *PageService) SetDatabaseTrashRestorer(restorer func(spaceSlug, trashRelPath string, trash frontmatter.DatabaseTrashData, spaceID int) (*model.Page, error)) {
 	s.databaseTrashRestorer = restorer
+}
+
+func (s *PageService) SetToggleStateRepository(repo *repository.ToggleStateRepository) {
+	s.toggleStateRepo = repo
 }
 
 // markGitDirty notifies the auto-commit worker (if configured) that this space
@@ -1462,12 +1467,24 @@ func (s *PageService) PermanentDelete(spaceSlug string, trashRelPath string) err
 	if err != nil {
 		return err
 	}
+	pageIDs := collectPageIDsFromMarkdownTree(trashAbsPath)
+	if raw, readErr := os.ReadFile(trashAbsPath); readErr == nil {
+		fm, _, _ := frontmatter.Parse(raw)
+		if fm.DatabaseTrash != nil && fm.DatabaseTrash.DatabaseID != "" && fm.DatabaseTrash.RowID != "" {
+			pageIDs = append(pageIDs, fm.DatabaseTrash.DatabaseID+":"+fm.DatabaseTrash.RowID)
+		}
+	}
 	if err := os.Remove(trashAbsPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete: %w", err)
 	}
 	trashChildDir := strings.TrimSuffix(trashAbsPath, ".md")
 	if _, err := os.Stat(trashChildDir); err == nil {
 		os.RemoveAll(trashChildDir)
+	}
+	if s.toggleStateRepo != nil {
+		if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
+			return err
+		}
 	}
 	return nil
 }

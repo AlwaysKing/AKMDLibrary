@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alwaysking/akmdlibrary/internal/model"
+	"github.com/alwaysking/akmdlibrary/internal/repository"
 	"github.com/alwaysking/akmdlibrary/pkg/databasecsv"
 	"github.com/alwaysking/akmdlibrary/pkg/filesystem"
 	"github.com/alwaysking/akmdlibrary/pkg/frontmatter"
@@ -25,9 +26,10 @@ var validDatabaseColumnTypes = map[string]bool{
 }
 
 type DatabaseService struct {
-	docsDir string
-	dbLocks sync.Map
-	gitSync *GitSyncWorker
+	docsDir         string
+	dbLocks         sync.Map
+	gitSync         *GitSyncWorker
+	toggleStateRepo *repository.ToggleStateRepository
 }
 
 func NewDatabaseService(docsDir string) *DatabaseService {
@@ -35,6 +37,10 @@ func NewDatabaseService(docsDir string) *DatabaseService {
 }
 
 func (s *DatabaseService) SetGitSyncWorker(w *GitSyncWorker) { s.gitSync = w }
+
+func (s *DatabaseService) SetToggleStateRepository(repo *repository.ToggleStateRepository) {
+	s.toggleStateRepo = repo
+}
 
 func (s *DatabaseService) markGitDirty(spaceSlug string) {
 	if s.gitSync != nil && spaceSlug != "" {
@@ -228,6 +234,15 @@ func (s *DatabaseService) Delete(spaceSlug, dbID string) error {
 	if err != nil {
 		return err
 	}
+	dbPath := filepath.Join(root, dir)
+	pageIDs := collectPageIDsFromMarkdownTree(dbPath)
+	if table, readErr := databasecsv.Read(filepath.Join(dbPath, "data.csv")); readErr == nil {
+		for _, row := range table.Rows {
+			if rowID := strings.TrimSpace(row["uuid"]); rowID != "" {
+				pageIDs = append(pageIDs, cfg.ID+":"+rowID)
+			}
+		}
+	}
 	keys := []string{s.lockKey(spaceSlug, dir)}
 	targets, _ := s.relationTargetDirs(spaceSlug, cfg)
 	for _, target := range targets {
@@ -238,8 +253,13 @@ func (s *DatabaseService) Delete(spaceSlug, dbID string) error {
 	for _, target := range targets {
 		_ = s.removeLinkedColumn(spaceSlug, target, cfg.ID)
 	}
-	if err := os.RemoveAll(filepath.Join(root, dir)); err != nil {
+	if err := os.RemoveAll(dbPath); err != nil {
 		return err
+	}
+	if s.toggleStateRepo != nil {
+		if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
+			return err
+		}
 	}
 	s.markGitDirty(spaceSlug)
 	return nil
@@ -656,10 +676,17 @@ func (s *DatabaseService) removeRow(spaceSlug, dbID, rowID string, toTrash bool)
 		return err
 	}
 	pagePath := filepath.Join(dbDir, "subpages", rowID+".md")
+	pageIDs := collectPageIDsFromMarkdownTree(pagePath)
+	pageIDs = append(pageIDs, cfg.ID+":"+rowID)
 	_ = os.Remove(pagePath)
 	if !toTrash {
 		// 进回收站时子页面目录已随行一起挪进 .trash；永久删除则连带子页面一起删掉
 		_ = os.RemoveAll(strings.TrimSuffix(pagePath, ".md"))
+		if s.toggleStateRepo != nil {
+			if err := s.toggleStateRepo.DeleteByPageIDs(pageIDs); err != nil {
+				return err
+			}
+		}
 	}
 	_ = s.rebuildAllLinked(spaceSlug)
 	s.markGitDirty(spaceSlug)

@@ -30,6 +30,34 @@ function isBlockAnchorId(id: any): id is string {
   return typeof id === 'string' && id.startsWith(BLOCK_ANCHOR_PREFIX);
 }
 
+export function createToggleBlockId(): string {
+  const randomId = globalThis.crypto?.randomUUID?.()
+    || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `${BLOCK_ANCHOR_PREFIX}${randomId.replace(/-/g, '')}`;
+}
+
+export function needsToggleMarkdownMigration(markdown: string): boolean {
+  let previousLineWasAnchor = false;
+  for (const line of markdown.split('\n')) {
+    const trimmed = line.trim();
+    if (BLOCK_ANCHOR_COMMENT_RE.test(trimmed)) {
+      previousLineWasAnchor = true;
+      continue;
+    }
+    if (!trimmed) continue;
+
+    const toggleOpenMatch = trimmed.match(/^<(toggle-h|toggle-list)([^>]*)>$/);
+    if (toggleOpenMatch) {
+      const attrs = parseTagAttributes(toggleOpenMatch[2]);
+      if (!attrs.id || attrs.expanded !== undefined || previousLineWasAnchor) {
+        return true;
+      }
+    }
+    previousLineWasAnchor = false;
+  }
+  return false;
+}
+
 /**
  * Parse markdown and convert to BlockNote blocks
  */
@@ -132,13 +160,12 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
         const attrMap = parseTagAttributes(attrs);
         const levelMatch = attrs.match(/level="(\d+)"/);
         const level = levelMatch ? parseInt(levelMatch[1]) : 1;
-        const expanded = parseToggleExpandedAttribute(attrMap.expanded);
         const block: any = {
+          id: attrMap.id || pendingAnchorId || createToggleBlockId(),
           type: 'heading',
           props: {
             level,
             isToggleable: true,
-            ...(expanded === undefined ? {} : { expanded }),
           },
           content: parseInlineFormatting(titleText),
         };
@@ -149,10 +176,10 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
       } else {
         // toggle-list
         const attrMap = parseTagAttributes(attrs);
-        const expanded = parseToggleExpandedAttribute(attrMap.expanded);
         const block: any = {
+          id: attrMap.id || pendingAnchorId || createToggleBlockId(),
           type: 'toggleListItem',
-          props: expanded === undefined ? {} : { expanded },
+          props: {},
           content: parseInlineFormatting(titleText),
         };
         if (contentText.trim()) {
@@ -871,19 +898,6 @@ function parseTagAttributes(attrText: string): Record<string, string> {
   return attrs;
 }
 
-function parseToggleExpandedAttribute(value: string | undefined): boolean | undefined {
-  if (value === undefined) return undefined;
-  const normalized = String(value).trim().toLowerCase();
-  if (normalized === '1' || normalized === 'true' || normalized === 'expanded' || normalized === 'open') return true;
-  if (normalized === '0' || normalized === 'false' || normalized === 'collapsed' || normalized === 'closed') return false;
-  return undefined;
-}
-
-function serializeToggleExpandedAttribute(expanded: boolean | undefined): string {
-  if (expanded === undefined) return '';
-  return ` expanded="${expanded ? '1' : '0'}"`;
-}
-
 function parseSyncedQuoted(text: string): Array<{ pageId: string; syncId: string }> {
   const quoted: Array<{ pageId: string; syncId: string }> = [];
   const qRegex = /<q\s+page-id="([^"]+)"\s+sync-id="([^"]+)"\s*\/>/g;
@@ -1091,7 +1105,9 @@ function serializeBlock(
   };
 
   const withBlockAnchor = (markdown: string) => {
-    if (!isBlockAnchorId(block.id) || !markdown) return markdown;
+    const isToggleBlock = block.type === 'toggleListItem'
+      || (block.type === 'heading' && block.props?.isToggleable);
+    if (isToggleBlock || !isBlockAnchorId(block.id) || !markdown) return markdown;
     return `<!-- ak-block-anchor: id="${escapeHtmlAttribute(block.id)}" -->\n${markdown}`;
   };
 
@@ -1142,8 +1158,8 @@ function serializeBlock(
     const childrenMd = block.children?.length
       ? block.children.map(serializeContainedChild).join('\n')
       : '';
-    const expandedAttr = serializeToggleExpandedAttribute(block.props?.expanded);
-    return finalizeBlock(`<toggle-h level="${level}"${expandedAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-h>`);
+    const idAttr = block.id ? ` id="${escapeHtmlAttribute(block.id)}"` : '';
+    return finalizeBlock(`<toggle-h${idAttr} level="${level}">\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-h>`);
   }
 
   // Toggle list item
@@ -1152,8 +1168,8 @@ function serializeBlock(
     const childrenMd = block.children?.length
       ? block.children.map(serializeContainedChild).join('\n')
       : '';
-    const expandedAttr = serializeToggleExpandedAttribute(block.props?.expanded);
-    return finalizeBlock(`<toggle-list${expandedAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-list>`);
+    const idAttr = block.id ? ` id="${escapeHtmlAttribute(block.id)}"` : '';
+    return finalizeBlock(`<toggle-list${idAttr}>\n<title>${title}</title>\n<content>${childrenMd ? '\n' + childrenMd + '\n' : ''}</content>\n</toggle-list>`);
   }
 
   // Regular blocks

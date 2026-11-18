@@ -222,7 +222,7 @@ function hello() {
 ### 折叠标题 `<toggle-h>`
 
 ```markdown
-<toggle-h level="2" expanded="1">
+<toggle-h id="akb_xxx" level="2">
 <title>标题文本</title>
 <content>
 子内容（任意块）
@@ -231,7 +231,8 @@ function hello() {
 ```
 
 - `level` 取值 1–4，对应 H1–H4 级别的折叠标题。
-- `expanded` 可选，`1` 表示展开，`0` 表示合拢；保存时会记录当前界面状态。
+- `id` 是该 toggle 的稳定 block id，用于关联用户级展开/折叠旁路状态。
+- 展开/折叠状态不写入 Markdown，按用户保存在服务端。
 - `<title>` 必填，支持行内格式。
 - `<content>` 必填（可空），内部递归嵌套任意块。
 - 支持嵌套：`<content>` 内可再放 `<toggle-h>`。
@@ -239,7 +240,7 @@ function hello() {
 ### 折叠列表项 `<toggle-list>`
 
 ```markdown
-<toggle-list expanded="0">
+<toggle-list id="akb_yyy">
 <title>列表项标题</title>
 <content>
 - 子项 1
@@ -249,9 +250,10 @@ function hello() {
 ```
 
 - 没有 level 属性。
+- `id` 为该 toggle 的稳定 block id。
 - 其余规则同 `<toggle-h>`。
 
-注意：标签必须**独占一行**（解析器按行匹配），如 `<toggle-h level="2">` 不能与下面的 `<title>` 写在同一行。
+注意：标签必须**独占一行**（解析器按行匹配），如 `<toggle-h id="akb_xxx" level="2">` 不能与下面的 `<title>` 写在同一行。
 
 ---
 
@@ -572,7 +574,7 @@ MD 文件中**连续空行**会被解析器视为段落分隔（即"没有段落
 <indent>
 子段落 1
 子段落 2
-<toggle-h level="3">
+<toggle-h id="akb_zzz" level="3">
 <title>缩进里的折叠块</title>
 <content>
 折叠内容
@@ -631,8 +633,8 @@ MD 文件中**连续空行**会被解析器视为段落分隔（即"没有段落
 | 标签 | 形式 | 必填属性 | 用途 |
 |------|------|---------|------|
 | `<table-block>` | 配对 | — | 包裹表格（pipe 或 JSON） |
-| `<toggle-h level="N">` | 配对 | `level` | 折叠标题 |
-| `<toggle-list>` | 配对 | — | 折叠列表项 |
+| `<toggle-h id="..." level="N">` | 配对 | `id`、`level` | 折叠标题 |
+| `<toggle-list id="...">` | 配对 | `id` | 折叠列表项 |
 | `<indent>` | 配对 | — | 子块缩进容器 |
 | `<column-list ratios="...">` | 配对 | — | 多列容器 |
 | `<column ratio="N">` | 配对 | — | 单列 |
