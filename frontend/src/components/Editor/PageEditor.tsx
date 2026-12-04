@@ -2660,6 +2660,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
   const immediateSyncInFlightRef = useRef<Promise<void> | null>(null);
   const immediateSyncQueuedRef = useRef(false);
+  const editorInstanceRef = useRef<any>(null);
   const editorRef = useRef<HTMLDivElement | null>(null);
   const [editorEl, setEditorEl] = useState<HTMLDivElement | null>(null);
   // Stable callback ref — avoids React calling null→element on every re-render
@@ -2712,13 +2713,98 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
     dictionary: customZh as any,
     trailingBlock: false,
     tabBehavior: 'prefer-indent',
-    uploadFile: async (file: File) => {
+    uploadFile: async (file: File, blockId?: string) => {
       const { spaceSlug, pageId } = identityRef.current;
-      const result = await uploadApi.upload(file, { pageId, spaceSlug });
-      return result.path;
+      const activeEditor = editorInstanceRef.current;
+      const block = blockId ? activeEditor?.getBlock(blockId) : null;
+      const previewUrl = file.type.startsWith('image/') ||
+        file.type.startsWith('video/') ||
+        file.type.startsWith('audio/')
+        ? URL.createObjectURL(file)
+        : undefined;
+
+      if (blockId && activeEditor) {
+        activeEditor.updateBlock(blockId, {
+          props: {
+            ...(block?.props || {}),
+            name: file.name,
+            ...(previewUrl ? { url: previewUrl } : {}),
+          },
+        } as any);
+      }
+      if (blockId) {
+        setFileUploadStates((prev) => ({
+          ...prev,
+          [blockId]: {
+            progress: 0,
+            status: 'uploading',
+            objectUrl: previewUrl,
+          },
+        }));
+      }
+
+      try {
+        const result = await uploadApi.uploadWithProgress(file, {
+          pageId,
+          spaceSlug,
+          onProgress: (progress) => {
+            if (!blockId) return;
+            setFileUploadStates((prev) => {
+              const current = prev[blockId] || {
+                progress: 0,
+                status: 'uploading' as const,
+                objectUrl: previewUrl,
+              };
+              return {
+                ...prev,
+                [blockId]: {
+                  ...current,
+                  progress,
+                },
+              };
+            });
+          },
+        });
+
+        if (blockId) {
+          const currentBlock = activeEditor?.getBlock(blockId);
+          if (activeEditor && currentBlock) {
+            activeEditor.updateBlock(blockId, {
+              props: {
+                ...(currentBlock.props || block?.props || {}),
+                name: file.name,
+                url: result.path,
+              },
+            } as any);
+          }
+          setFileUploadStates((prev) => {
+            const next = { ...prev };
+            delete next[blockId];
+            return next;
+          });
+          if (previewUrl) {
+            setTimeout(() => URL.revokeObjectURL(previewUrl), 0);
+          }
+        }
+        return result.path;
+      } catch (error) {
+        if (blockId) {
+          setFileUploadStates((prev) => ({
+            ...prev,
+            [blockId]: {
+              progress: prev[blockId]?.progress ?? 0,
+              status: 'error',
+              objectUrl: previewUrl || prev[blockId]?.objectUrl,
+            },
+          }));
+        }
+        showToast(error instanceof Error ? error.message : '上传失败');
+        throw error;
+      }
     },
     _tiptapOptions: { extensions: [CustomTabIndent, CustomInputRules, NumberedListIndexFix, InternalLinkBadge, TableCellHighlight, TableHeaderIndicators, ColumnDropPlugin, FindReplaceExtension] },
   } as any);
+  editorInstanceRef.current = editor;
   setToggleEditorContext(editor, identityRef.current);
 
   // Wire up the editor ref for ToggleHeadingInputRules
@@ -2952,7 +3038,11 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
         wrapper.appendChild(overlay);
       }
 
-      overlay.textContent = state.status === 'error' ? '上传失败' : `${state.progress}%`;
+      overlay.textContent = state.status === 'error'
+        ? '上传失败'
+        : state.progress >= 100
+          ? '处理中…'
+          : `上传中 ${state.progress}%`;
       overlay.dataset.status = state.status;
     });
   }, [editorEl, fileUploadStates]);
@@ -5215,6 +5305,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
           });
         } catch (error) {
           console.error('[FileDrop] upload FAILED', error);
+          showToast(error instanceof Error ? error.message : '上传失败');
           setFileUploadStates((prev) => ({
             ...prev,
             [insertedBlock.id]: {

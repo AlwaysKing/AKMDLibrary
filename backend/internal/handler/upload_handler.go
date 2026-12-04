@@ -31,8 +31,8 @@ func NewUploadHandler(pageService *service.PageService, uploadDir string, iconDi
 }
 
 func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
-	// Check if it's a multipart form
-	if err := r.ParseMultipartForm(10 << 20); err != nil { // 10MB max
+	// 10MB stays in memory; larger multipart files are spooled to disk.
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
 		http.Error(w, "Failed to parse form", http.StatusBadRequest)
 		return
 	}
@@ -53,17 +53,10 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		slug = r.FormValue("space_slug")
 	}
 
-	// Read file content
-	content, err := io.ReadAll(file)
-	if err != nil {
-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
-		return
-	}
-
 	var filePath string
 	if pageID != "" && slug != "" {
 		// Upload to page's _assets directory
-		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, content)
+		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, file)
 		if uploadErr != nil {
 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
 			return
@@ -74,7 +67,7 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		// Upload to system upload directory
 		filePath = fmt.Sprintf("/api/upload/%s", header.Filename)
 		uploadPath := filepath.Join(h.uploadDir, header.Filename)
-		if err := os.WriteFile(uploadPath, content, 0644); err != nil {
+		if err := saveUploadedFile(file, uploadPath); err != nil {
 			http.Error(w, "Failed to save file", http.StatusInternalServerError)
 			return
 		}
@@ -91,10 +84,15 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
-		os.MkdirAll(userDir, 0755)
-
 		iconPath := filepath.Join(userDir, iconName+ext)
-		os.WriteFile(iconPath, content, 0644)
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "Failed to read file", http.StatusInternalServerError)
+			return
+		}
+		if err := saveUploadedFile(file, iconPath); err != nil {
+			http.Error(w, "Failed to save icon", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	// Add to cover library if requested
@@ -105,14 +103,40 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
-		os.MkdirAll(userDir, 0755)
-
 		coverPath := filepath.Join(userDir, coverName+ext)
-		os.WriteFile(coverPath, content, 0644)
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "Failed to read file", http.StatusInternalServerError)
+			return
+		}
+		if err := saveUploadedFile(file, coverPath); err != nil {
+			http.Error(w, "Failed to save cover", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"path": filePath})
+}
+
+func saveUploadedFile(source io.Reader, targetPath string) error {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		return err
+	}
+
+	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, source); err != nil {
+		out.Close()
+		os.Remove(targetPath)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(targetPath)
+		return err
+	}
+	return nil
 }
 
 func (h *UploadHandler) ServeUpload(w http.ResponseWriter, r *http.Request) {
@@ -213,16 +237,17 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read the icon file from library
+	// Open the icon file from library
 	iconPath := filepath.Join(h.iconDir, strconv.Itoa(userID), req.IconName)
-	content, err := os.ReadFile(iconPath)
+	iconFile, err := os.Open(iconPath)
 	if err != nil {
 		http.Error(w, "Icon not found", http.StatusNotFound)
 		return
 	}
+	defer iconFile.Close()
 
 	// Copy to page's _assets directory
-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, content)
+	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
 	if err != nil {
 		http.Error(w, "Failed to copy icon", http.StatusInternalServerError)
 		return
@@ -337,16 +362,17 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read the cover file from library
+	// Open the cover file from library
 	coverPath := filepath.Join(h.coverDir, strconv.Itoa(userID), req.CoverName)
-	content, err := os.ReadFile(coverPath)
+	coverFile, err := os.Open(coverPath)
 	if err != nil {
 		http.Error(w, "Cover not found", http.StatusNotFound)
 		return
 	}
+	defer coverFile.Close()
 
 	// Copy to page's _assets directory
-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, content)
+	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
 	if err != nil {
 		http.Error(w, "Failed to copy cover", http.StatusInternalServerError)
 		return
@@ -397,15 +423,8 @@ func (h *UploadHandler) UploadIcon(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	content, err := io.ReadAll(file)
-	if err != nil {
-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
-		return
-	}
-
 	userID := middleware.GetUserID(r)
 	userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
-	os.MkdirAll(userDir, 0755)
 
 	iconName := r.FormValue("icon_name")
 	ext := filepath.Ext(header.Filename)
@@ -420,7 +439,7 @@ func (h *UploadHandler) UploadIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.WriteFile(targetPath, content, 0644); err != nil {
+	if err := saveUploadedFile(file, targetPath); err != nil {
 		http.Error(w, "Failed to save file", http.StatusInternalServerError)
 		return
 	}
@@ -527,15 +546,8 @@ func (h *UploadHandler) UploadCover(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	content, err := io.ReadAll(file)
-	if err != nil {
-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
-		return
-	}
-
 	userID := middleware.GetUserID(r)
 	userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
-	os.MkdirAll(userDir, 0755)
 
 	coverName := r.FormValue("cover_name")
 	ext := filepath.Ext(header.Filename)
@@ -550,7 +562,7 @@ func (h *UploadHandler) UploadCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.WriteFile(targetPath, content, 0644); err != nil {
+	if err := saveUploadedFile(file, targetPath); err != nil {
 		http.Error(w, "Failed to save file", http.StatusInternalServerError)
 		return
 	}

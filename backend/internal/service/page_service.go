@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -991,7 +992,7 @@ func (s *PageService) GetAssetPath(spaceSlug string, pageID string, assetPath st
 	return absPath, nil
 }
 
-func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, content []byte) (string, error) {
+func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, source io.Reader) (string, error) {
 	s.markGitDirty(spaceSlug)
 	repo, err := s.getRepo(spaceSlug)
 	if err != nil {
@@ -1012,7 +1013,17 @@ func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename stri
 	}
 
 	filePath := filepath.Join(assetsDir, filename)
-	if err := os.WriteFile(filePath, content, 0644); err != nil {
+	out, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return "", fmt.Errorf("failed to save asset: %w", err)
+	}
+	if _, err := io.Copy(out, source); err != nil {
+		out.Close()
+		os.Remove(filePath)
+		return "", fmt.Errorf("failed to save asset: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(filePath)
 		return "", fmt.Errorf("failed to save asset: %w", err)
 	}
 

@@ -30,6 +30,11 @@ function isBlockAnchorId(id: any): id is string {
   return typeof id === 'string' && id.startsWith(BLOCK_ANCHOR_PREFIX);
 }
 
+function persistentMediaUrl(url: any): string {
+  const value = String(url || '');
+  return /^(blob|file):/i.test(value) ? '' : value;
+}
+
 export function createToggleBlockId(): string {
   const randomId = globalThis.crypto?.randomUUID?.()
     || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
@@ -1280,7 +1285,7 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
       return '---';
 
     case 'image': {
-      const url = block.props?.url || '';
+      const url = persistentMediaUrl(block.props?.url);
       const caption = block.props?.caption || '';
       const previewWidth = block.props?.previewWidth;
       const textAlignment = block.props?.textAlignment;
@@ -1294,7 +1299,7 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
     }
 
     case 'video': {
-      const vUrl = block.props?.url || '';
+      const vUrl = persistentMediaUrl(block.props?.url);
       const vCaption = block.props?.caption || '';
       const vPreviewWidth = block.props?.previewWidth;
       const vTextAlignment = block.props?.textAlignment;
@@ -1308,14 +1313,14 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
     }
 
     case 'file': {
-      const fUrl = block.props?.url || '';
+      const fUrl = persistentMediaUrl(block.props?.url);
       const fName = block.props?.name || '';
       const fCaption = block.props?.caption || '';
       return `<file-block url="${escapeHtmlAttribute(fUrl)}" name="${escapeHtmlAttribute(fName)}" caption="${escapeHtmlAttribute(fCaption)}"></file-block>`;
     }
 
     case 'audio': {
-      const aUrl = block.props?.url || '';
+      const aUrl = persistentMediaUrl(block.props?.url);
       const aName = block.props?.name || '';
       const aCaption = block.props?.caption || '';
       const aShowPreview = block.props?.showPreview !== false;

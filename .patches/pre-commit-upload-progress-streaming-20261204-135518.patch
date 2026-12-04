@@ -1,0 +1,540 @@
+diff --git a/backend/internal/handler/upload_handler.go b/backend/internal/handler/upload_handler.go
+index b962cd0..6905dc5 100644
+--- a/backend/internal/handler/upload_handler.go
++++ b/backend/internal/handler/upload_handler.go
+@@ -31,8 +31,8 @@ func NewUploadHandler(pageService *service.PageService, uploadDir string, iconDi
+ }
+ 
+ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+-	// Check if it's a multipart form
+-	if err := r.ParseMultipartForm(10 << 20); err != nil { // 10MB max
++	// 10MB stays in memory; larger multipart files are spooled to disk.
++	if err := r.ParseMultipartForm(10 << 20); err != nil {
+ 		http.Error(w, "Failed to parse form", http.StatusBadRequest)
+ 		return
+ 	}
+@@ -53,17 +53,10 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		slug = r.FormValue("space_slug")
+ 	}
+ 
+-	// Read file content
+-	content, err := io.ReadAll(file)
+-	if err != nil {
+-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
+-		return
+-	}
+-
+ 	var filePath string
+ 	if pageID != "" && slug != "" {
+ 		// Upload to page's _assets directory
+-		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, content)
++		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, file)
+ 		if uploadErr != nil {
+ 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
+ 			return
+@@ -74,7 +67,7 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		// Upload to system upload directory
+ 		filePath = fmt.Sprintf("/api/upload/%s", header.Filename)
+ 		uploadPath := filepath.Join(h.uploadDir, header.Filename)
+-		if err := os.WriteFile(uploadPath, content, 0644); err != nil {
++		if err := saveUploadedFile(file, uploadPath); err != nil {
+ 			http.Error(w, "Failed to save file", http.StatusInternalServerError)
+ 			return
+ 		}
+@@ -91,10 +84,15 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 
+ 		userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
+-		os.MkdirAll(userDir, 0755)
+-
+ 		iconPath := filepath.Join(userDir, iconName+ext)
+-		os.WriteFile(iconPath, content, 0644)
++		if _, err := file.Seek(0, io.SeekStart); err != nil {
++			http.Error(w, "Failed to read file", http.StatusInternalServerError)
++			return
++		}
++		if err := saveUploadedFile(file, iconPath); err != nil {
++			http.Error(w, "Failed to save icon", http.StatusInternalServerError)
++			return
++		}
+ 	}
+ 
+ 	// Add to cover library if requested
+@@ -105,16 +103,42 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 
+ 		userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
+-		os.MkdirAll(userDir, 0755)
+-
+ 		coverPath := filepath.Join(userDir, coverName+ext)
+-		os.WriteFile(coverPath, content, 0644)
++		if _, err := file.Seek(0, io.SeekStart); err != nil {
++			http.Error(w, "Failed to read file", http.StatusInternalServerError)
++			return
++		}
++		if err := saveUploadedFile(file, coverPath); err != nil {
++			http.Error(w, "Failed to save cover", http.StatusInternalServerError)
++			return
++		}
+ 	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(map[string]string{"path": filePath})
+ }
+ 
++func saveUploadedFile(source io.Reader, targetPath string) error {
++	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
++		return err
++	}
++
++	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
++	if err != nil {
++		return err
++	}
++	if _, err := io.Copy(out, source); err != nil {
++		out.Close()
++		os.Remove(targetPath)
++		return err
++	}
++	if err := out.Close(); err != nil {
++		os.Remove(targetPath)
++		return err
++	}
++	return nil
++}
++
+ func (h *UploadHandler) ServeUpload(w http.ResponseWriter, r *http.Request) {
+ 	filename := r.URL.Path[len("/api/upload/"):]
+ 	if filename == "" {
+@@ -213,16 +237,17 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	// Read the icon file from library
++	// Open the icon file from library
+ 	iconPath := filepath.Join(h.iconDir, strconv.Itoa(userID), req.IconName)
+-	content, err := os.ReadFile(iconPath)
++	iconFile, err := os.Open(iconPath)
+ 	if err != nil {
+ 		http.Error(w, "Icon not found", http.StatusNotFound)
+ 		return
+ 	}
++	defer iconFile.Close()
+ 
+ 	// Copy to page's _assets directory
+-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, content)
++	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
+ 	if err != nil {
+ 		http.Error(w, "Failed to copy icon", http.StatusInternalServerError)
+ 		return
+@@ -337,16 +362,17 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	// Read the cover file from library
++	// Open the cover file from library
+ 	coverPath := filepath.Join(h.coverDir, strconv.Itoa(userID), req.CoverName)
+-	content, err := os.ReadFile(coverPath)
++	coverFile, err := os.Open(coverPath)
+ 	if err != nil {
+ 		http.Error(w, "Cover not found", http.StatusNotFound)
+ 		return
+ 	}
++	defer coverFile.Close()
+ 
+ 	// Copy to page's _assets directory
+-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, content)
++	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
+ 	if err != nil {
+ 		http.Error(w, "Failed to copy cover", http.StatusInternalServerError)
+ 		return
+@@ -397,15 +423,8 @@ func (h *UploadHandler) UploadIcon(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	defer file.Close()
+ 
+-	content, err := io.ReadAll(file)
+-	if err != nil {
+-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
+-		return
+-	}
+-
+ 	userID := middleware.GetUserID(r)
+ 	userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
+-	os.MkdirAll(userDir, 0755)
+ 
+ 	iconName := r.FormValue("icon_name")
+ 	ext := filepath.Ext(header.Filename)
+@@ -420,7 +439,7 @@ func (h *UploadHandler) UploadIcon(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	if err := os.WriteFile(targetPath, content, 0644); err != nil {
++	if err := saveUploadedFile(file, targetPath); err != nil {
+ 		http.Error(w, "Failed to save file", http.StatusInternalServerError)
+ 		return
+ 	}
+@@ -527,15 +546,8 @@ func (h *UploadHandler) UploadCover(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	defer file.Close()
+ 
+-	content, err := io.ReadAll(file)
+-	if err != nil {
+-		http.Error(w, "Failed to read file", http.StatusInternalServerError)
+-		return
+-	}
+-
+ 	userID := middleware.GetUserID(r)
+ 	userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
+-	os.MkdirAll(userDir, 0755)
+ 
+ 	coverName := r.FormValue("cover_name")
+ 	ext := filepath.Ext(header.Filename)
+@@ -550,7 +562,7 @@ func (h *UploadHandler) UploadCover(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	if err := os.WriteFile(targetPath, content, 0644); err != nil {
++	if err := saveUploadedFile(file, targetPath); err != nil {
+ 		http.Error(w, "Failed to save file", http.StatusInternalServerError)
+ 		return
+ 	}
+diff --git a/backend/internal/service/page_service.go b/backend/internal/service/page_service.go
+index f4cfc7f..e9944c3 100644
+--- a/backend/internal/service/page_service.go
++++ b/backend/internal/service/page_service.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"log"
+ 	"os"
+ 	"path/filepath"
+@@ -991,7 +992,7 @@ func (s *PageService) GetAssetPath(spaceSlug string, pageID string, assetPath st
+ 	return absPath, nil
+ }
+ 
+-func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, content []byte) (string, error) {
++func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, source io.Reader) (string, error) {
+ 	s.markGitDirty(spaceSlug)
+ 	repo, err := s.getRepo(spaceSlug)
+ 	if err != nil {
+@@ -1012,7 +1013,17 @@ func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename stri
+ 	}
+ 
+ 	filePath := filepath.Join(assetsDir, filename)
+-	if err := os.WriteFile(filePath, content, 0644); err != nil {
++	out, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
++	if err != nil {
++		return "", fmt.Errorf("failed to save asset: %w", err)
++	}
++	if _, err := io.Copy(out, source); err != nil {
++		out.Close()
++		os.Remove(filePath)
++		return "", fmt.Errorf("failed to save asset: %w", err)
++	}
++	if err := out.Close(); err != nil {
++		os.Remove(filePath)
+ 		return "", fmt.Errorf("failed to save asset: %w", err)
+ 	}
+ 
+diff --git a/frontend/src/api/upload.ts b/frontend/src/api/upload.ts
+index ddb3c1d..080578f 100644
+--- a/frontend/src/api/upload.ts
++++ b/frontend/src/api/upload.ts
+@@ -1,3 +1,5 @@
++const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 60_000;
++
+ export const uploadApi = {
+   uploadWithProgress: async (
+     file: File,
+@@ -5,6 +7,7 @@ export const uploadApi = {
+       onProgress?: (progress: number) => void;
+       pageId?: string;
+       spaceSlug?: string;
++      idleTimeoutMs?: number;
+     }
+   ): Promise<{ path: string }> => {
+     const formData = new FormData();
+@@ -18,8 +21,33 @@ export const uploadApi = {
+ 
+     return new Promise((resolve, reject) => {
+       const xhr = new XMLHttpRequest();
++      const idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_UPLOAD_IDLE_TIMEOUT_MS;
++      let settled = false;
++      let idleTimer: ReturnType<typeof setTimeout> | null = null;
++
++      const clearIdleTimer = () => {
++        if (idleTimer) {
++          clearTimeout(idleTimer);
++          idleTimer = null;
++        }
++      };
++      const finish = (callback: () => void) => {
++        if (settled) return;
++        settled = true;
++        clearIdleTimer();
++        callback();
++      };
++      const resetIdleTimer = () => {
++        if (settled) return;
++        clearIdleTimer();
++        idleTimer = setTimeout(() => {
++          finish(() => reject(new Error('上传超时，请检查网络连接或文件大小')));
++          xhr.abort();
++        }, idleTimeoutMs);
++      };
+ 
+       xhr.upload.addEventListener('progress', (event) => {
++        resetIdleTimer();
+         if (!event.lengthComputable) return;
+         const progress = Math.round((event.loaded / event.total) * 100);
+         options?.onProgress?.(progress);
+@@ -28,16 +56,23 @@ export const uploadApi = {
+       xhr.addEventListener('load', () => {
+         if (xhr.status >= 200 && xhr.status < 300) {
+           try {
+-            resolve(JSON.parse(xhr.responseText));
++            const data = JSON.parse(xhr.responseText);
++            finish(() => resolve(data));
+           } catch (error) {
+-            reject(error);
++            finish(() => reject(error));
+           }
+         } else {
+-          reject(new Error('Upload failed'));
++          const detail = String(xhr.responseText || '').trim();
++          finish(() => reject(new Error(detail || `上传失败（HTTP ${xhr.status}）`)));
+         }
+       });
+ 
+-      xhr.addEventListener('error', () => reject(new Error('Upload failed')));
++      xhr.addEventListener('error', () => {
++        finish(() => reject(new Error('上传失败，请检查网络连接')));
++      });
++      xhr.addEventListener('abort', () => {
++        finish(() => reject(new Error('上传已中止')));
++      });
+       xhr.open('POST', '/api/upload');
+ 
+       const token = localStorage.getItem('token');
+@@ -45,6 +80,7 @@ export const uploadApi = {
+         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+       }
+ 
++      resetIdleTimer();
+       xhr.send(formData);
+     });
+   },
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index 36f0552..ed0d9ba 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -2660,6 +2660,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
+   const immediateSyncInFlightRef = useRef<Promise<void> | null>(null);
+   const immediateSyncQueuedRef = useRef(false);
++  const editorInstanceRef = useRef<any>(null);
+   const editorRef = useRef<HTMLDivElement | null>(null);
+   const [editorEl, setEditorEl] = useState<HTMLDivElement | null>(null);
+   // Stable callback ref — avoids React calling null→element on every re-render
+@@ -2712,13 +2713,98 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+     dictionary: customZh as any,
+     trailingBlock: false,
+     tabBehavior: 'prefer-indent',
+-    uploadFile: async (file: File) => {
++    uploadFile: async (file: File, blockId?: string) => {
+       const { spaceSlug, pageId } = identityRef.current;
+-      const result = await uploadApi.upload(file, { pageId, spaceSlug });
+-      return result.path;
++      const activeEditor = editorInstanceRef.current;
++      const block = blockId ? activeEditor?.getBlock(blockId) : null;
++      const previewUrl = file.type.startsWith('image/') ||
++        file.type.startsWith('video/') ||
++        file.type.startsWith('audio/')
++        ? URL.createObjectURL(file)
++        : undefined;
++
++      if (blockId && activeEditor) {
++        activeEditor.updateBlock(blockId, {
++          props: {
++            ...(block?.props || {}),
++            name: file.name,
++            ...(previewUrl ? { url: previewUrl } : {}),
++          },
++        } as any);
++      }
++      if (blockId) {
++        setFileUploadStates((prev) => ({
++          ...prev,
++          [blockId]: {
++            progress: 0,
++            status: 'uploading',
++            objectUrl: previewUrl,
++          },
++        }));
++      }
++
++      try {
++        const result = await uploadApi.uploadWithProgress(file, {
++          pageId,
++          spaceSlug,
++          onProgress: (progress) => {
++            if (!blockId) return;
++            setFileUploadStates((prev) => {
++              const current = prev[blockId] || {
++                progress: 0,
++                status: 'uploading' as const,
++                objectUrl: previewUrl,
++              };
++              return {
++                ...prev,
++                [blockId]: {
++                  ...current,
++                  progress,
++                },
++              };
++            });
++          },
++        });
++
++        if (blockId) {
++          const currentBlock = activeEditor?.getBlock(blockId);
++          if (activeEditor && currentBlock) {
++            activeEditor.updateBlock(blockId, {
++              props: {
++                ...(currentBlock.props || block?.props || {}),
++                name: file.name,
++                url: result.path,
++              },
++            } as any);
++          }
++          setFileUploadStates((prev) => {
++            const next = { ...prev };
++            delete next[blockId];
++            return next;
++          });
++          if (previewUrl) {
++            setTimeout(() => URL.revokeObjectURL(previewUrl), 0);
++          }
++        }
++        return result.path;
++      } catch (error) {
++        if (blockId) {
++          setFileUploadStates((prev) => ({
++            ...prev,
++            [blockId]: {
++              progress: prev[blockId]?.progress ?? 0,
++              status: 'error',
++              objectUrl: previewUrl || prev[blockId]?.objectUrl,
++            },
++          }));
++        }
++        showToast(error instanceof Error ? error.message : '上传失败');
++        throw error;
++      }
+     },
+     _tiptapOptions: { extensions: [CustomTabIndent, CustomInputRules, NumberedListIndexFix, InternalLinkBadge, TableCellHighlight, TableHeaderIndicators, ColumnDropPlugin, FindReplaceExtension] },
+   } as any);
++  editorInstanceRef.current = editor;
+   setToggleEditorContext(editor, identityRef.current);
+ 
+   // Wire up the editor ref for ToggleHeadingInputRules
+@@ -2952,7 +3038,11 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+         wrapper.appendChild(overlay);
+       }
+ 
+-      overlay.textContent = state.status === 'error' ? '上传失败' : `${state.progress}%`;
++      overlay.textContent = state.status === 'error'
++        ? '上传失败'
++        : state.progress >= 100
++          ? '处理中…'
++          : `上传中 ${state.progress}%`;
+       overlay.dataset.status = state.status;
+     });
+   }, [editorEl, fileUploadStates]);
+@@ -5215,6 +5305,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+           });
+         } catch (error) {
+           console.error('[FileDrop] upload FAILED', error);
++          showToast(error instanceof Error ? error.message : '上传失败');
+           setFileUploadStates((prev) => ({
+             ...prev,
+             [insertedBlock.id]: {
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index bb8e0ab..f2e7ae0 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -2928,7 +2928,7 @@ a.is-internal-link {
+   position: absolute;
+   right: 10px;
+   bottom: 10px;
+-  min-width: 52px;
++  min-width: 84px;
+   padding: 4px 8px;
+   border-radius: 999px;
+   background: rgba(17, 17, 17, 0.82);
+@@ -2936,9 +2936,12 @@ a.is-internal-link {
+   font-size: 12px;
+   line-height: 1;
+   font-weight: 600;
++  font-variant-numeric: tabular-nums;
++  white-space: nowrap;
+   text-align: center;
+   pointer-events: none;
+   z-index: 4;
++  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+ }
+ 
+ .bn-upload-progress-overlay[data-status="error"] {
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index e643a31..721b000 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -30,6 +30,11 @@ function isBlockAnchorId(id: any): id is string {
+   return typeof id === 'string' && id.startsWith(BLOCK_ANCHOR_PREFIX);
+ }
+ 
++function persistentMediaUrl(url: any): string {
++  const value = String(url || '');
++  return /^(blob|file):/i.test(value) ? '' : value;
++}
++
+ export function createToggleBlockId(): string {
+   const randomId = globalThis.crypto?.randomUUID?.()
+     || `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+@@ -1280,7 +1285,7 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
+       return '---';
+ 
+     case 'image': {
+-      const url = block.props?.url || '';
++      const url = persistentMediaUrl(block.props?.url);
+       const caption = block.props?.caption || '';
+       const previewWidth = block.props?.previewWidth;
+       const textAlignment = block.props?.textAlignment;
+@@ -1294,7 +1299,7 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
+     }
+ 
+     case 'video': {
+-      const vUrl = block.props?.url || '';
++      const vUrl = persistentMediaUrl(block.props?.url);
+       const vCaption = block.props?.caption || '';
+       const vPreviewWidth = block.props?.previewWidth;
+       const vTextAlignment = block.props?.textAlignment;
+@@ -1308,14 +1313,14 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
+     }
+ 
+     case 'file': {
+-      const fUrl = block.props?.url || '';
++      const fUrl = persistentMediaUrl(block.props?.url);
+       const fName = block.props?.name || '';
+       const fCaption = block.props?.caption || '';
+       return `<file-block url="${escapeHtmlAttribute(fUrl)}" name="${escapeHtmlAttribute(fName)}" caption="${escapeHtmlAttribute(fCaption)}"></file-block>`;
+     }
+ 
+     case 'audio': {
+-      const aUrl = block.props?.url || '';
++      const aUrl = persistentMediaUrl(block.props?.url);
+       const aName = block.props?.name || '';
+       const aCaption = block.props?.caption || '';
+       const aShowPreview = block.props?.showPreview !== false;

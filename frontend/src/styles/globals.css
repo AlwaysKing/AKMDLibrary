@@ -2928,7 +2928,7 @@ a.is-internal-link {
   position: absolute;
   right: 10px;
   bottom: 10px;
-  min-width: 52px;
+  min-width: 84px;
   padding: 4px 8px;
   border-radius: 999px;
   background: rgba(17, 17, 17, 0.82);
@@ -2936,9 +2936,12 @@ a.is-internal-link {
   font-size: 12px;
   line-height: 1;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   text-align: center;
   pointer-events: none;
   z-index: 4;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
 }
 
 .bn-upload-progress-overlay[data-status="error"] {
