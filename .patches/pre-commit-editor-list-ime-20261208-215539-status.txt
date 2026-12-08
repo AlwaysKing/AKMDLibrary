@@ -1,0 +1,3 @@
+ M frontend/src/components/Editor/PageEditor.tsx
+?? .patches/pre-commit-editor-list-ime-20261208-215539-status.txt
+?? .patches/pre-commit-editor-list-ime-20261208-215539.patch

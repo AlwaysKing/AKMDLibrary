@@ -1,0 +1,179 @@
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index ed0d9ba..e120b60 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -60,6 +60,7 @@ import { clearHeaderHandleLock, getHeaderHandleLock, isHeaderMenuOpen, setHeader
+ import { showToast } from '../Toast';
+ import { getCodeThemeRegistration, normalizeCodeTheme, type CodeThemeValue } from '../../utils/codeTheme';
+ import { normalizeInternalPageLink, parseInternalPageLink } from '../../utils/internalLinks';
++import { isDesktopRuntime } from '../../utils/desktopRuntime';
+ 
+ // Supported languages for code block syntax highlighting
+ // Keys must match Shiki bundled language IDs (https://shiki.style/languages)
+@@ -175,6 +176,15 @@ function isEmptyTextBlock(block: any): boolean {
+   return !content || (Array.isArray(content) && content.length === 0);
+ }
+ 
++function getSingleParagraphBlock(blocks: any[]): any | null {
++  if (blocks.length !== 1) return null;
++  const block = blocks[0];
++  if (block?.type !== 'paragraph') return null;
++  if (!Array.isArray(block.content) || block.content.length === 0) return null;
++  if (Array.isArray(block.children) && block.children.length > 0) return null;
++  return block;
++}
++
+ function getSyncedBlockChildDeleteTarget(blocks: any[], blockId: string) {
+   const path = findBlockPath(blocks, blockId);
+   if (!path || path.length < 2) return null;
+@@ -203,6 +213,10 @@ function isListItemBlock(block: any): boolean {
+   return block?.type === 'bulletListItem' || block?.type === 'numberedListItem';
+ }
+ 
++function isTextPasteListItemBlock(block: any): boolean {
++  return isListItemBlock(block) || block?.type === 'checkListItem' || block?.type === 'toggleListItem';
++}
++
+ function getInlinePlainText(content: any): string {
+   if (!Array.isArray(content)) return '';
+   return content.map((item: any) => {
+@@ -2713,6 +2727,46 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+     dictionary: customZh as any,
+     trailingBlock: false,
+     tabBehavior: 'prefer-indent',
++    pasteHandler: ({ event, editor: pasteEditor, defaultPasteHandler }: {
++      event: ClipboardEvent;
++      editor: any;
++      defaultPasteHandler: (options?: { prioritizeMarkdownOverHTML?: boolean; plainTextAsMarkdown?: boolean }) => boolean | undefined;
++    }) => {
++      const clipboardData = event.clipboardData;
++      if (!clipboardData) return defaultPasteHandler();
++
++      const selection = pasteEditor.prosemirrorView?.state.selection;
++      const currentBlock = pasteEditor.getTextCursorPosition().block;
++      const structuredTypes = ['blocknote/html', 'text/markdown', 'vscode-editor-data', 'Files'];
++      if (
++        !selection?.empty ||
++        !isTextPasteListItemBlock(currentBlock) ||
++        !isEmptyTextBlock(currentBlock) ||
++        structuredTypes.some((type) => clipboardData.types.includes(type))
++      ) {
++        return defaultPasteHandler();
++      }
++
++      const plainText = clipboardData.getData('text/plain');
++      const html = clipboardData.getData('text/html');
++      const plainParagraph = plainText
++        ? getSingleParagraphBlock(pasteEditor.tryParseMarkdownToBlocks(plainText))
++        : null;
++
++      // Explicit Markdown blocks keep BlockNote's normal paste behavior.
++      if (plainText && !plainParagraph) return defaultPasteHandler();
++
++      if (html) {
++        const htmlParagraph = getSingleParagraphBlock(pasteEditor.tryParseHTMLToBlocks(html));
++        if (!htmlParagraph) return defaultPasteHandler();
++        pasteEditor.insertInlineContent(htmlParagraph.content, { updateSelection: true });
++        return true;
++      }
++
++      if (!plainParagraph) return defaultPasteHandler();
++      pasteEditor.insertInlineContent(plainParagraph.content, { updateSelection: true });
++      return true;
++    },
+     uploadFile: async (file: File, blockId?: string) => {
+       const { spaceSlug, pageId } = identityRef.current;
+       const activeEditor = editorInstanceRef.current;
+@@ -6280,6 +6334,54 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+     const EDGE_THRESHOLD = 60;  // px from edge that triggers auto-scroll
+     const MAX_AUTO_SPEED = 14;  // max px per frame, scaled by depth into edge
+     let suppressNextDeleteBeforeInput = false;
++    let imeEmptyNumberedBlockId: string | null = null;
++
++    const recoverEmptyNumberedComposition = (startBlockId: string | null, text?: string) => {
++      if (!startBlockId) return false;
++      try {
++        const currentBlock = editor.getTextCursorPosition().block;
++        if (currentBlock.id === startBlockId) return false;
++        const previous = getPreviousSiblingInSameParent(editor.document, currentBlock.id)?.previous;
++        if (previous?.id !== startBlockId) return false;
++
++        const content = text !== undefined
++          ? [{ type: 'text', text, styles: {} }]
++          : currentBlock.content;
++        if (!Array.isArray(content) || content.length === 0) return false;
++
++        editor.updateBlock(startBlockId as any, { content } as any);
++        removeBlocksEnhanced(editor, [{ id: currentBlock.id } as any]);
++        editor.focus();
++        requestAnimationFrame(() => {
++          try {
++            editor.setTextCursorPosition(startBlockId as any, 'end');
++          } catch {}
++        });
++        return true;
++      } catch {
++        return false;
++      }
++    };
++
++    const handleCompositionStart = () => {
++      imeEmptyNumberedBlockId = null;
++      if (!isDesktopRuntime()) return;
++      try {
++        const block = editor.getTextCursorPosition().block;
++        if (block.type === 'numberedListItem' && isEmptyTextBlock(block)) {
++          imeEmptyNumberedBlockId = block.id;
++        }
++      } catch {}
++    };
++
++    const handleCompositionEnd = () => {
++      const startBlockId = imeEmptyNumberedBlockId;
++      imeEmptyNumberedBlockId = null;
++      if (!startBlockId) return;
++      window.setTimeout(() => {
++        recoverEmptyNumberedComposition(startBlockId);
++      }, 0);
++    };
+ 
+     function updateSelection(ids: string[]) {
+       setBlockSelection(ids.length > 0 ? ids : null);
+@@ -6807,6 +6909,19 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+ 	    };
+ 
+     const handleBeforeInput = (e: InputEvent) => {
++      const targetEl = e.target as HTMLElement | null;
++      if (
++        imeEmptyNumberedBlockId &&
++        targetEl?.closest('[data-page-editor="true"]') &&
++        e.inputType === 'insertFromComposition' &&
++        e.data &&
++        recoverEmptyNumberedComposition(imeEmptyNumberedBlockId, e.data)
++      ) {
++        imeEmptyNumberedBlockId = null;
++        e.preventDefault();
++        e.stopImmediatePropagation();
++        return;
++      }
+       if (!suppressNextDeleteBeforeInput) return;
+       if (typeof e.inputType !== 'string' || !e.inputType.startsWith('delete')) return;
+       e.preventDefault();
+@@ -7246,6 +7361,8 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+       }));
+     };
+ 
++    container.addEventListener('compositionstart', handleCompositionStart, true);
++    container.addEventListener('compositionend', handleCompositionEnd, true);
+     document.addEventListener('keydown', handleKeyDown, true);
+     document.addEventListener('beforeinput', handleBeforeInput, true);
+     // Shift+click on a single block uses CAPTURE on the editor container so
+@@ -7262,6 +7379,8 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+     scrollableArea.addEventListener('scroll', handleScroll);
+ 
+     return () => {
++      container.removeEventListener('compositionstart', handleCompositionStart, true);
++      container.removeEventListener('compositionend', handleCompositionEnd, true);
+       document.removeEventListener('keydown', handleKeyDown, true);
+       document.removeEventListener('beforeinput', handleBeforeInput, true);
+ 	      container.removeEventListener('mousedown', handleShiftClickCapture, true);
