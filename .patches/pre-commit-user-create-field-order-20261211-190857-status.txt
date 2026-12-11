@@ -1,0 +1,3 @@
+ M frontend/src/pages/AdminPage.tsx
+?? .patches/pre-commit-user-create-field-order-20261211-190857-status.txt
+?? .patches/pre-commit-user-create-field-order-20261211-190857.patch

@@ -1,0 +1,37 @@
+diff --git a/frontend/src/pages/AdminPage.tsx b/frontend/src/pages/AdminPage.tsx
+index 049ba43..9359cd0 100644
+--- a/frontend/src/pages/AdminPage.tsx
++++ b/frontend/src/pages/AdminPage.tsx
+@@ -823,7 +823,7 @@ export default function AdminPage() {
+     return (
+     <form onSubmit={handleSaveUserPanel} className="p-6">
+       {isEditing ? null : (
+-        // 创建模式：[头像] [用户名] [显示名] [密码] [身份下拉] ✔ ✗
++        // 创建模式：[头像] [显示名] [用户名] [密码] [身份下拉] ✔ ✗
+         <div className="flex items-center gap-2">
+           {/* 头像选择 */}
+           <div className="relative" ref={userAvatarPickerRef}>
+@@ -854,17 +854,17 @@ export default function AdminPage() {
+           </div>
+           <input
+             type="text"
+-            value={userFormData.username}
+-            onChange={(e) => setUserFormData({ ...userFormData, username: e.target.value })}
+-            placeholder="用户名"
++            value={userFormData.display_name}
++            onChange={(e) => setUserFormData({ ...userFormData, display_name: e.target.value })}
++            placeholder="显示名称"
+             className="flex-1 px-2 py-1.5 border border-notion-border rounded text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+             required
+           />
+           <input
+             type="text"
+-            value={userFormData.display_name}
+-            onChange={(e) => setUserFormData({ ...userFormData, display_name: e.target.value })}
+-            placeholder="显示名称"
++            value={userFormData.username}
++            onChange={(e) => setUserFormData({ ...userFormData, username: e.target.value })}
++            placeholder="用户名"
+             className="flex-1 px-2 py-1.5 border border-notion-border rounded text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+             required
+           />
