@@ -1,0 +1,13 @@
+M  backend/internal/app/app.go
+M  backend/internal/handler/page_handler.go
+M  backend/internal/handler/upload_handler.go
+A  backend/internal/service/asset_service.go
+A  backend/internal/service/asset_service_test.go
+M  backend/internal/service/database_service.go
+M  frontend/src/components/Editor/BlockNoteComponents.tsx
+M  frontend/src/components/Editor/EditorPageContext.ts
+M  frontend/src/components/Editor/PageEditor.tsx
+M  frontend/src/styles/globals.css
+A  frontend/src/utils/editorAssets.ts
+?? .patches/pre-commit-db-subpage-upload-download-20261216-213029-status.txt
+?? .patches/pre-commit-db-subpage-upload-download-20261216-213029.patch

@@ -16,13 +16,15 @@ import (
 
 type PageHandler struct {
 	pageService  *service.PageService
+	assetService *service.AssetService
 	spaceService *service.SpaceService
 	authService  *service.AuthService
 }
 
-func NewPageHandler(pageService *service.PageService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
+func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
 	return &PageHandler{
 		pageService:  pageService,
+		assetService: assetService,
 		spaceService: spaceService,
 		authService:  authService,
 	}
@@ -230,7 +232,7 @@ func (h *PageHandler) ServeAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	assetPath := strings.Join(parts[assetIdx+1:], "/")
 
-	filePath, err := h.pageService.GetAssetPath(slug, pageID, assetPath)
+	filePath, err := h.assetService.GetAssetPath(slug, pageID, assetPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return

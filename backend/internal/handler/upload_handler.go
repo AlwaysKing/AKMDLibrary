@@ -15,18 +15,18 @@ import (
 )
 
 type UploadHandler struct {
-	pageService *service.PageService
-	uploadDir   string
-	iconDir     string
-	coverDir    string
+	assetService *service.AssetService
+	uploadDir    string
+	iconDir      string
+	coverDir     string
 }
 
-func NewUploadHandler(pageService *service.PageService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
+func NewUploadHandler(assetService *service.AssetService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
 	return &UploadHandler{
-		pageService: pageService,
-		uploadDir:   uploadDir,
-		iconDir:     iconDir,
-		coverDir:    coverDir,
+		assetService: assetService,
+		uploadDir:    uploadDir,
+		iconDir:      iconDir,
+		coverDir:     coverDir,
 	}
 }
 
@@ -56,7 +56,7 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	var filePath string
 	if pageID != "" && slug != "" {
 		// Upload to page's _assets directory
-		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, file)
+		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, header.Filename, file)
 		if uploadErr != nil {
 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
 			return
@@ -247,7 +247,7 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
 	defer iconFile.Close()
 
 	// Copy to page's _assets directory
-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
+	assetPath, err := h.assetService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
 	if err != nil {
 		http.Error(w, "Failed to copy icon", http.StatusInternalServerError)
 		return
@@ -372,7 +372,7 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
 	defer coverFile.Close()
 
 	// Copy to page's _assets directory
-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
+	assetPath, err := h.assetService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
 	if err != nil {
 		http.Error(w, "Failed to copy cover", http.StatusInternalServerError)
 		return

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"github.com/alwaysking/akmdlibrary/pkg/databasecsv"
 	"github.com/alwaysking/akmdlibrary/pkg/filesystem"
 	"github.com/alwaysking/akmdlibrary/pkg/frontmatter"
+	"github.com/alwaysking/akmdlibrary/pkg/uuidutil"
 	"github.com/google/uuid"
 )
 
@@ -808,6 +810,77 @@ func (s *DatabaseService) PutRowPage(spaceSlug, dbID, rowID, markdown string) er
 	}
 	s.markGitDirty(spaceSlug)
 	return nil
+}
+
+func (s *DatabaseService) UploadRowAsset(spaceSlug, dbID, rowID, filename string, source io.Reader) (string, error) {
+	root, dir, _, err := s.findDB(spaceSlug, dbID)
+	if err != nil {
+		return "", err
+	}
+	unlock := s.lockDBs([]string{s.lockKey(spaceSlug, dir)})
+	defer unlock()
+	if _, err := s.GetRow(spaceSlug, dbID, rowID); err != nil {
+		return "", err
+	}
+
+	filename = filepath.Base(strings.TrimSpace(filename))
+	if filename == "" || filename == "." {
+		return "", errors.New("invalid asset filename")
+	}
+	assetID := uuidutil.NewPageID()
+	assetsDir := filepath.Join(root, dir, "subpages", rowID, "_assets", assetID)
+	if err := os.MkdirAll(assetsDir, 0755); err != nil {
+		return "", fmt.Errorf("failed to create row assets directory: %w", err)
+	}
+
+	filePath := filepath.Join(assetsDir, filename)
+	out, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return "", fmt.Errorf("failed to save row asset: %w", err)
+	}
+	if _, err := io.Copy(out, source); err != nil {
+		out.Close()
+		os.Remove(filePath)
+		return "", fmt.Errorf("failed to save row asset: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(filePath)
+		return "", fmt.Errorf("failed to save row asset: %w", err)
+	}
+
+	s.markGitDirty(spaceSlug)
+	return filepath.ToSlash(filepath.Join(assetID, filename)), nil
+}
+
+func (s *DatabaseService) GetRowAssetPath(spaceSlug, dbID, rowID, assetPath string) (string, error) {
+	root, dir, _, err := s.findDB(spaceSlug, dbID)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.GetRow(spaceSlug, dbID, rowID); err != nil {
+		return "", err
+	}
+
+	assetsRoot := filepath.Join(root, dir, "subpages", rowID, "_assets")
+	absAssetsRoot, err := filepath.Abs(assetsRoot)
+	if err != nil {
+		return "", err
+	}
+	absFile := filepath.Join(absAssetsRoot, filepath.FromSlash(assetPath))
+	if !isWithinDir(absAssetsRoot, absFile) {
+		return "", errors.New("invalid asset path")
+	}
+	info, err := os.Stat(absFile)
+	if os.IsNotExist(err) {
+		return "", errors.New("asset not found")
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errors.New("asset not found")
+	}
+	return absFile, nil
 }
 
 func (s *DatabaseService) writeRowTrashPackage(spaceSlug, root, dir string, cfg *model.DatabaseConfig, rowID string, row map[string]string) error {

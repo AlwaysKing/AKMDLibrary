@@ -21,6 +21,8 @@ import '@blocknote/react/style.css';
 import { markdownToBlocks, blocksToMarkdown, needsToggleMarkdownMigration } from '../../utils/markdown';
 import { blockNoteComponents, setBlockSelection, getSelectedBlockIds, normalizeSelectedBlockIds, isDragMenuOpen, setSyntheticDragHandleTarget, GROUP_ORDER, ColorListContent, findBlockDeep, SLASH_MENU_ENGLISH } from './BlockNoteComponents';
 import { removeBlocksEnhanced } from './blockHelpers';
+import { setEditorAssetIdentity } from './EditorPageContext';
+import { downloadEditorAsset, resolveEditorAssetUrl } from '../../utils/editorAssets';
 import { PageReferenceBlockSpec } from './PageReferenceBlock';
 import { ControlledHeadingBlockSpec, ControlledToggleListItemBlockSpec } from './ControlledToggleBlocks';
 import { flushToggleStateSaves, getToggleExpanded, hydratePageToggleStates, setToggleEditorContext } from './toggleStateStore';
@@ -674,34 +676,6 @@ function normalizeSyncedBlockSelection(
   }
 
   return uniqueIds.filter((id) => selected.has(id));
-}
-
-function resolvePageAssetUrl(rawUrl: string | undefined, spaceSlug?: string, pageId?: string): string {
-  const url = String(rawUrl || '').trim();
-  if (!url) return '';
-  if (
-    url.startsWith('/api/') ||
-    url.startsWith('http://') ||
-    url.startsWith('https://') ||
-    url.startsWith('blob:') ||
-    url.startsWith('data:')
-  ) {
-    return url;
-  }
-  if (!spaceSlug || !pageId) return url;
-
-  let assetPath = url;
-  if (assetPath.startsWith('./_assets/')) {
-    assetPath = assetPath.slice('./_assets/'.length);
-  } else if (assetPath.startsWith('_assets/')) {
-    assetPath = assetPath.slice('_assets/'.length);
-  } else if (assetPath.startsWith('/_assets/')) {
-    assetPath = assetPath.slice('/_assets/'.length);
-  } else if (assetPath.startsWith('/')) {
-    return assetPath;
-  }
-
-  return `/api/spaces/${spaceSlug}/pages/${pageId}/assets/${assetPath}`;
 }
 
 function createDefaultInternalPageIcon() {
@@ -2860,6 +2834,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
   } as any);
   editorInstanceRef.current = editor;
   setToggleEditorContext(editor, identityRef.current);
+  setEditorAssetIdentity(editor, identityRef.current);
 
   // Wire up the editor ref for ToggleHeadingInputRules
   useEffect(() => {
@@ -3225,14 +3200,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
   const downloadImageBlock = useCallback((blockId: string) => {
     const block = getBlockById(blockId);
     const { spaceSlug, pageId } = identityRef.current;
-    const url = resolvePageAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
-    if (!url) return;
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = (block?.props as any)?.name || 'image';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    downloadEditorAsset((block?.props as any)?.url, (block?.props as any)?.name, spaceSlug, pageId);
   }, [getBlockById]);
 
   const duplicateImageBlock = useCallback((blockId: string) => {
@@ -3253,7 +3221,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
   const openImageFullscreen = useCallback((blockId: string) => {
     const block = getBlockById(blockId);
     const { spaceSlug, pageId } = identityRef.current;
-    const url = resolvePageAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
+    const url = resolveEditorAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
     if (!url) return;
     setImageLightbox({
       url,
@@ -3308,7 +3276,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
         const block = getBlockById(blockId);
         const blockProps = (block?.props as any) || {};
         const currentAlignment = (blockProps.textAlignment || 'center') as 'left' | 'center' | 'right';
-        const resolvedMediaUrl = resolvePageAssetUrl(blockProps.url, identityRef.current.spaceSlug, identityRef.current.pageId);
+        const resolvedMediaUrl = resolveEditorAssetUrl(blockProps.url, identityRef.current.spaceSlug, identityRef.current.pageId);
         const wrapper = blockContent.querySelector('.bn-file-block-content-wrapper') as HTMLElement | null;
         const mediaWrapper = blockContent.querySelector('.bn-visual-media-wrapper') as HTMLElement | null;
         const imageEl = blockContent.querySelector('img.bn-visual-media') as HTMLImageElement | null;
@@ -3629,7 +3597,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
           const block = findBlockDeep(editor.document, blockId!);
           if (!block) return;
           const { spaceSlug, pageId } = identityRef.current;
-          const url = resolvePageAssetUrl((block.props as any)?.url, spaceSlug, pageId);
+          const url = resolveEditorAssetUrl((block.props as any)?.url, spaceSlug, pageId);
           if (url) {
             window.open(url, '_blank', 'noopener,noreferrer');
           }

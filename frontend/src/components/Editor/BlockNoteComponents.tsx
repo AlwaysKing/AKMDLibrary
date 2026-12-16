@@ -24,9 +24,11 @@ import { setBlockDragData, isDragHandled, clearBlockDragData, getBlockDragData, 
 import PageIcon from './PageIcon';
 import { parseDatabaseMarkdown } from './database/viewConfig';
 import { personalApi } from '../../api/personal';
+import { saveSpaceFileAs } from '../../api/files';
 import { usePersonalStore } from '../../stores/personalStore';
-import { getEditorPageContext } from './EditorPageContext';
+import { getEditorAssetIdentity, getEditorPageContext } from './EditorPageContext';
 import { moveToggleState } from './toggleStateStore';
+import { downloadEditorAsset } from '../../utils/editorAssets';
 
 // ==================== Menu Context ====================
 interface MenuContextValue {
@@ -1864,6 +1866,14 @@ const LinkIcon: React.FC = () => (
   </svg>
 );
 
+const DownloadIcon: React.FC = () => (
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M10 3.25v8.5" />
+    <path d="M6.75 8.75 10 12l3.25-3.25" />
+    <path d="M4 15.5h12" />
+  </svg>
+);
+
 // Notion "Duplicate" icon (two overlapping squares)
 const DuplicateIcon: React.FC = () => (
   <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
@@ -2402,6 +2412,7 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
   const blockId = getDragHandleBlockId();
   const currentBlock = blockId ? findBlockDeep(editor.document, blockId) : null;
   const pageContext = getEditorPageContext(editor);
+  const assetIdentity = getEditorAssetIdentity(editor);
   const linkedPageId = currentBlock?.type === 'pageReference' || currentBlock?.type === 'subpage'
     ? String(currentBlock.props?.pageId || '')
     : '';
@@ -2414,6 +2425,10 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
     return !!activeView?.readonly;
   })();
   const isDatabaseLocked = databaseLockOverride ?? parsedDatabaseLocked;
+  const currentProps = (currentBlock?.props || {}) as Record<string, any>;
+  const isFileReference = currentBlock?.type === 'fileContent' && !!String(currentProps.path || '').trim();
+  const isDownloadableAsset = ['file', 'image', 'video', 'audio'].includes(String(currentBlock?.type || '')) && !!String(currentProps.url || '').trim();
+  const canDownloadBlock = isFileReference || isDownloadableAsset;
 
   useEffect(() => {
     setDatabaseLockOverride(null);
@@ -2488,6 +2503,33 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
     };
     editor.insertBlocks([blockData] as any, blockId as any, 'after');
     onClose();
+  };
+
+  const handleDownloadBlock = async () => {
+    if (!currentBlock || !canDownloadBlock) return;
+    if (isFileReference) {
+      const filePath = String(currentProps.path || '').trim();
+      const spaceSlug = assetIdentity?.spaceSlug || pageContext?.spaceSlug || '';
+      onClose();
+      if (!filePath || !spaceSlug) {
+        showToast('无法下载文件');
+        return;
+      }
+      try {
+        await saveSpaceFileAs(spaceSlug, filePath);
+      } catch (error) {
+        console.error('download file reference failed', error);
+        showToast('文件下载失败');
+      }
+      return;
+    }
+
+    const spaceSlug = assetIdentity?.spaceSlug || pageContext?.spaceSlug;
+    const pageId = assetIdentity?.pageId || pageContext?.currentPageId;
+    const preferredName = String(currentProps.name || currentProps.caption || '').trim();
+    const downloaded = downloadEditorAsset(String(currentProps.url || ''), preferredName, spaceSlug, pageId);
+    onClose();
+    if (!downloaded) showToast('无法下载文件');
   };
 
   const handleDelete = async () => {
@@ -2634,6 +2676,13 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
         <span className="drag-handle-menu-item-icon"><DuplicateIcon /></span>
         <span className="drag-handle-menu-item-label">创建副本</span>
       </div>
+
+      {canDownloadBlock && (
+        <div className="drag-handle-menu-item" onClick={() => void handleDownloadBlock()}>
+          <span className="drag-handle-menu-item-icon"><DownloadIcon /></span>
+          <span className="drag-handle-menu-item-label">下载</span>
+        </div>
+      )}
 
       {linkedPageId && (
         <>

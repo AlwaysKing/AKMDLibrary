@@ -143,6 +143,7 @@ func New(cfg Config) (*App, error) {
 	databaseService.SetGitSyncWorker(gitSyncWorker)
 	databaseService.SetToggleStateRepository(toggleStateRepo)
 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
+	assetService := service.NewAssetService(pageService, databaseService)
 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
 
 	// Sync spaces from filesystem on startup
@@ -160,8 +161,8 @@ func New(cfg Config) (*App, error) {
 	desktopHandler := handler.NewDesktopHandler(authService)
 	userHandler := handler.NewUserHandler(userService)
 	spaceHandler := handler.NewSpaceHandler(spaceService, authService, cfg.DesktopMode)
-	pageHandler := handler.NewPageHandler(pageService, spaceService, authService)
-	uploadHandler := handler.NewUploadHandler(pageService, uploadDir, iconDir, coverDir)
+	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService)
+	uploadHandler := handler.NewUploadHandler(assetService, uploadDir, iconDir, coverDir)
 	prefHandler := handler.NewPreferenceHandler(prefService)
 	personalHandler := handler.NewPersonalHandler(personalService)
 	siteSettingHandler := handler.NewSiteSettingHandler(siteSettingService, siteDir)

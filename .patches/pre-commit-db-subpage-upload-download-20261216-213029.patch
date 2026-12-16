@@ -1,0 +1,660 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index 7505df3..bd449e1 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -143,6 +143,7 @@ func New(cfg Config) (*App, error) {
+ 	databaseService.SetGitSyncWorker(gitSyncWorker)
+ 	databaseService.SetToggleStateRepository(toggleStateRepo)
+ 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
++	assetService := service.NewAssetService(pageService, databaseService)
+ 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
+ 
+ 	// Sync spaces from filesystem on startup
+@@ -160,8 +161,8 @@ func New(cfg Config) (*App, error) {
+ 	desktopHandler := handler.NewDesktopHandler(authService)
+ 	userHandler := handler.NewUserHandler(userService)
+ 	spaceHandler := handler.NewSpaceHandler(spaceService, authService, cfg.DesktopMode)
+-	pageHandler := handler.NewPageHandler(pageService, spaceService, authService)
+-	uploadHandler := handler.NewUploadHandler(pageService, uploadDir, iconDir, coverDir)
++	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService)
++	uploadHandler := handler.NewUploadHandler(assetService, uploadDir, iconDir, coverDir)
+ 	prefHandler := handler.NewPreferenceHandler(prefService)
+ 	personalHandler := handler.NewPersonalHandler(personalService)
+ 	siteSettingHandler := handler.NewSiteSettingHandler(siteSettingService, siteDir)
+diff --git a/backend/internal/handler/page_handler.go b/backend/internal/handler/page_handler.go
+index 0e2e426..cbd4668 100644
+--- a/backend/internal/handler/page_handler.go
++++ b/backend/internal/handler/page_handler.go
+@@ -16,13 +16,15 @@ import (
+ 
+ type PageHandler struct {
+ 	pageService  *service.PageService
++	assetService *service.AssetService
+ 	spaceService *service.SpaceService
+ 	authService  *service.AuthService
+ }
+ 
+-func NewPageHandler(pageService *service.PageService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
++func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
+ 	return &PageHandler{
+ 		pageService:  pageService,
++		assetService: assetService,
+ 		spaceService: spaceService,
+ 		authService:  authService,
+ 	}
+@@ -230,7 +232,7 @@ func (h *PageHandler) ServeAsset(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	assetPath := strings.Join(parts[assetIdx+1:], "/")
+ 
+-	filePath, err := h.pageService.GetAssetPath(slug, pageID, assetPath)
++	filePath, err := h.assetService.GetAssetPath(slug, pageID, assetPath)
+ 	if err != nil {
+ 		http.Error(w, err.Error(), http.StatusNotFound)
+ 		return
+diff --git a/backend/internal/handler/upload_handler.go b/backend/internal/handler/upload_handler.go
+index 6905dc5..28d45d0 100644
+--- a/backend/internal/handler/upload_handler.go
++++ b/backend/internal/handler/upload_handler.go
+@@ -15,18 +15,18 @@ import (
+ )
+ 
+ type UploadHandler struct {
+-	pageService *service.PageService
+-	uploadDir   string
+-	iconDir     string
+-	coverDir    string
++	assetService *service.AssetService
++	uploadDir    string
++	iconDir      string
++	coverDir     string
+ }
+ 
+-func NewUploadHandler(pageService *service.PageService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
++func NewUploadHandler(assetService *service.AssetService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
+ 	return &UploadHandler{
+-		pageService: pageService,
+-		uploadDir:   uploadDir,
+-		iconDir:     iconDir,
+-		coverDir:    coverDir,
++		assetService: assetService,
++		uploadDir:    uploadDir,
++		iconDir:      iconDir,
++		coverDir:     coverDir,
+ 	}
+ }
+ 
+@@ -56,7 +56,7 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 	var filePath string
+ 	if pageID != "" && slug != "" {
+ 		// Upload to page's _assets directory
+-		relativePath, uploadErr := h.pageService.UploadAsset(slug, pageID, header.Filename, file)
++		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, header.Filename, file)
+ 		if uploadErr != nil {
+ 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
+ 			return
+@@ -247,7 +247,7 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
+ 	defer iconFile.Close()
+ 
+ 	// Copy to page's _assets directory
+-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
++	assetPath, err := h.assetService.UploadAsset(req.SpaceSlug, req.PageID, req.IconName, iconFile)
+ 	if err != nil {
+ 		http.Error(w, "Failed to copy icon", http.StatusInternalServerError)
+ 		return
+@@ -372,7 +372,7 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
+ 	defer coverFile.Close()
+ 
+ 	// Copy to page's _assets directory
+-	assetPath, err := h.pageService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
++	assetPath, err := h.assetService.UploadAsset(req.SpaceSlug, req.PageID, req.CoverName, coverFile)
+ 	if err != nil {
+ 		http.Error(w, "Failed to copy cover", http.StatusInternalServerError)
+ 		return
+diff --git a/backend/internal/service/asset_service.go b/backend/internal/service/asset_service.go
+new file mode 100644
+index 0000000..991319d
+--- /dev/null
++++ b/backend/internal/service/asset_service.go
+@@ -0,0 +1,39 @@
++package service
++
++import (
++	"io"
++	"strings"
++)
++
++// AssetService 统一处理普通页面与 database 行页面的附件。
++type AssetService struct {
++	pageService     *PageService
++	databaseService *DatabaseService
++}
++
++func NewAssetService(pageService *PageService, databaseService *DatabaseService) *AssetService {
++	return &AssetService{pageService: pageService, databaseService: databaseService}
++}
++
++func (s *AssetService) UploadAsset(spaceSlug, pageID, filename string, source io.Reader) (string, error) {
++	if dbID, rowID, ok := splitDatabaseRowPageID(pageID); ok {
++		return s.databaseService.UploadRowAsset(spaceSlug, dbID, rowID, filename, source)
++	}
++	return s.pageService.UploadAsset(spaceSlug, pageID, filename, source)
++}
++
++func (s *AssetService) GetAssetPath(spaceSlug, pageID, assetPath string) (string, error) {
++	if dbID, rowID, ok := splitDatabaseRowPageID(pageID); ok {
++		return s.databaseService.GetRowAssetPath(spaceSlug, dbID, rowID, assetPath)
++	}
++	return s.pageService.GetAssetPath(spaceSlug, pageID, assetPath)
++}
++
++// splitDatabaseRowPageID 解析前端为 database 行页面生成的 dbID:rowID 标识。
++func splitDatabaseRowPageID(pageID string) (string, string, bool) {
++	dbID, rowID, ok := strings.Cut(pageID, ":")
++	if !ok || dbID == "" || rowID == "" || strings.Contains(rowID, ":") {
++		return "", "", false
++	}
++	return dbID, rowID, true
++}
+diff --git a/backend/internal/service/asset_service_test.go b/backend/internal/service/asset_service_test.go
+new file mode 100644
+index 0000000..9a1d3b2
+--- /dev/null
++++ b/backend/internal/service/asset_service_test.go
+@@ -0,0 +1,81 @@
++package service
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++)
++
++func TestAssetServiceDatabaseRowUploadAndRead(t *testing.T) {
++	docsDir := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(docsDir, "test-space"), 0755); err != nil {
++		t.Fatal(err)
++	}
++	databaseService := NewDatabaseService(docsDir)
++	database, err := databaseService.Create("test-space", model.CreateDatabaseRequest{Name: "tasks"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	row, err := databaseService.CreateRow("test-space", database.ID, "tester", map[string]string{"title": "任务"})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	assetService := NewAssetService(nil, databaseService)
++	rowPageID := database.ID + ":" + row.UUID
++	relativePath, err := assetService.UploadAsset("test-space", rowPageID, "report.txt", strings.NewReader("row asset"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	assetPath, err := assetService.GetAssetPath("test-space", rowPageID, relativePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	content, err := os.ReadFile(assetPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(content) != "row asset" {
++		t.Fatalf("asset content = %q, want %q", content, "row asset")
++	}
++	expectedRoot := filepath.Join(docsDir, "test-space", "_database", "tasks", "subpages", row.UUID, "_assets")
++	if !isWithinDir(expectedRoot, assetPath) {
++		t.Fatalf("asset path %q is outside %q", assetPath, expectedRoot)
++	}
++}
++
++func TestAssetServiceRejectsDatabaseRowPathTraversal(t *testing.T) {
++	docsDir := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(docsDir, "test-space"), 0755); err != nil {
++		t.Fatal(err)
++	}
++	databaseService := NewDatabaseService(docsDir)
++	database, err := databaseService.Create("test-space", model.CreateDatabaseRequest{Name: "tasks"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	row, err := databaseService.CreateRow("test-space", database.ID, "tester", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	assetService := NewAssetService(nil, databaseService)
++	if _, err := assetService.GetAssetPath("test-space", database.ID+":"+row.UUID, "../data.csv"); err == nil {
++		t.Fatal("expected path traversal to be rejected")
++	}
++}
++
++func TestSplitDatabaseRowPageID(t *testing.T) {
++	dbID, rowID, ok := splitDatabaseRowPageID("database:row")
++	if !ok || dbID != "database" || rowID != "row" {
++		t.Fatalf("splitDatabaseRowPageID() = %q, %q, %v", dbID, rowID, ok)
++	}
++	for _, pageID := range []string{"", "plain-page", "database:", ":row", "database:row:extra"} {
++		if _, _, ok := splitDatabaseRowPageID(pageID); ok {
++			t.Fatalf("splitDatabaseRowPageID(%q) unexpectedly matched", pageID)
++		}
++	}
++}
+diff --git a/backend/internal/service/database_service.go b/backend/internal/service/database_service.go
+index 289dcbf..6bd5ff0 100644
+--- a/backend/internal/service/database_service.go
++++ b/backend/internal/service/database_service.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
+@@ -16,6 +17,7 @@ import (
+ 	"github.com/alwaysking/akmdlibrary/pkg/databasecsv"
+ 	"github.com/alwaysking/akmdlibrary/pkg/filesystem"
+ 	"github.com/alwaysking/akmdlibrary/pkg/frontmatter"
++	"github.com/alwaysking/akmdlibrary/pkg/uuidutil"
+ 	"github.com/google/uuid"
+ )
+ 
+@@ -810,6 +812,77 @@ func (s *DatabaseService) PutRowPage(spaceSlug, dbID, rowID, markdown string) er
+ 	return nil
+ }
+ 
++func (s *DatabaseService) UploadRowAsset(spaceSlug, dbID, rowID, filename string, source io.Reader) (string, error) {
++	root, dir, _, err := s.findDB(spaceSlug, dbID)
++	if err != nil {
++		return "", err
++	}
++	unlock := s.lockDBs([]string{s.lockKey(spaceSlug, dir)})
++	defer unlock()
++	if _, err := s.GetRow(spaceSlug, dbID, rowID); err != nil {
++		return "", err
++	}
++
++	filename = filepath.Base(strings.TrimSpace(filename))
++	if filename == "" || filename == "." {
++		return "", errors.New("invalid asset filename")
++	}
++	assetID := uuidutil.NewPageID()
++	assetsDir := filepath.Join(root, dir, "subpages", rowID, "_assets", assetID)
++	if err := os.MkdirAll(assetsDir, 0755); err != nil {
++		return "", fmt.Errorf("failed to create row assets directory: %w", err)
++	}
++
++	filePath := filepath.Join(assetsDir, filename)
++	out, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
++	if err != nil {
++		return "", fmt.Errorf("failed to save row asset: %w", err)
++	}
++	if _, err := io.Copy(out, source); err != nil {
++		out.Close()
++		os.Remove(filePath)
++		return "", fmt.Errorf("failed to save row asset: %w", err)
++	}
++	if err := out.Close(); err != nil {
++		os.Remove(filePath)
++		return "", fmt.Errorf("failed to save row asset: %w", err)
++	}
++
++	s.markGitDirty(spaceSlug)
++	return filepath.ToSlash(filepath.Join(assetID, filename)), nil
++}
++
++func (s *DatabaseService) GetRowAssetPath(spaceSlug, dbID, rowID, assetPath string) (string, error) {
++	root, dir, _, err := s.findDB(spaceSlug, dbID)
++	if err != nil {
++		return "", err
++	}
++	if _, err := s.GetRow(spaceSlug, dbID, rowID); err != nil {
++		return "", err
++	}
++
++	assetsRoot := filepath.Join(root, dir, "subpages", rowID, "_assets")
++	absAssetsRoot, err := filepath.Abs(assetsRoot)
++	if err != nil {
++		return "", err
++	}
++	absFile := filepath.Join(absAssetsRoot, filepath.FromSlash(assetPath))
++	if !isWithinDir(absAssetsRoot, absFile) {
++		return "", errors.New("invalid asset path")
++	}
++	info, err := os.Stat(absFile)
++	if os.IsNotExist(err) {
++		return "", errors.New("asset not found")
++	}
++	if err != nil {
++		return "", err
++	}
++	if info.IsDir() {
++		return "", errors.New("asset not found")
++	}
++	return absFile, nil
++}
++
+ func (s *DatabaseService) writeRowTrashPackage(spaceSlug, root, dir string, cfg *model.DatabaseConfig, rowID string, row map[string]string) error {
+ 	dbDir := filepath.Join(root, dir)
+ 	pagePath := filepath.Join(dbDir, "subpages", rowID+".md")
+diff --git a/frontend/src/components/Editor/BlockNoteComponents.tsx b/frontend/src/components/Editor/BlockNoteComponents.tsx
+index 9940e33..e1974e3 100644
+--- a/frontend/src/components/Editor/BlockNoteComponents.tsx
++++ b/frontend/src/components/Editor/BlockNoteComponents.tsx
+@@ -24,9 +24,11 @@ import { setBlockDragData, isDragHandled, clearBlockDragData, getBlockDragData,
+ import PageIcon from './PageIcon';
+ import { parseDatabaseMarkdown } from './database/viewConfig';
+ import { personalApi } from '../../api/personal';
++import { saveSpaceFileAs } from '../../api/files';
+ import { usePersonalStore } from '../../stores/personalStore';
+-import { getEditorPageContext } from './EditorPageContext';
++import { getEditorAssetIdentity, getEditorPageContext } from './EditorPageContext';
+ import { moveToggleState } from './toggleStateStore';
++import { downloadEditorAsset } from '../../utils/editorAssets';
+ 
+ // ==================== Menu Context ====================
+ interface MenuContextValue {
+@@ -1864,6 +1866,14 @@ const LinkIcon: React.FC = () => (
+   </svg>
+ );
+ 
++const DownloadIcon: React.FC = () => (
++  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++    <path d="M10 3.25v8.5" />
++    <path d="M6.75 8.75 10 12l3.25-3.25" />
++    <path d="M4 15.5h12" />
++  </svg>
++);
++
+ // Notion "Duplicate" icon (two overlapping squares)
+ const DuplicateIcon: React.FC = () => (
+   <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+@@ -2402,6 +2412,7 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
+   const blockId = getDragHandleBlockId();
+   const currentBlock = blockId ? findBlockDeep(editor.document, blockId) : null;
+   const pageContext = getEditorPageContext(editor);
++  const assetIdentity = getEditorAssetIdentity(editor);
+   const linkedPageId = currentBlock?.type === 'pageReference' || currentBlock?.type === 'subpage'
+     ? String(currentBlock.props?.pageId || '')
+     : '';
+@@ -2414,6 +2425,10 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
+     return !!activeView?.readonly;
+   })();
+   const isDatabaseLocked = databaseLockOverride ?? parsedDatabaseLocked;
++  const currentProps = (currentBlock?.props || {}) as Record<string, any>;
++  const isFileReference = currentBlock?.type === 'fileContent' && !!String(currentProps.path || '').trim();
++  const isDownloadableAsset = ['file', 'image', 'video', 'audio'].includes(String(currentBlock?.type || '')) && !!String(currentProps.url || '').trim();
++  const canDownloadBlock = isFileReference || isDownloadableAsset;
+ 
+   useEffect(() => {
+     setDatabaseLockOverride(null);
+@@ -2490,6 +2505,33 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
+     onClose();
+   };
+ 
++  const handleDownloadBlock = async () => {
++    if (!currentBlock || !canDownloadBlock) return;
++    if (isFileReference) {
++      const filePath = String(currentProps.path || '').trim();
++      const spaceSlug = assetIdentity?.spaceSlug || pageContext?.spaceSlug || '';
++      onClose();
++      if (!filePath || !spaceSlug) {
++        showToast('无法下载文件');
++        return;
++      }
++      try {
++        await saveSpaceFileAs(spaceSlug, filePath);
++      } catch (error) {
++        console.error('download file reference failed', error);
++        showToast('文件下载失败');
++      }
++      return;
++    }
++
++    const spaceSlug = assetIdentity?.spaceSlug || pageContext?.spaceSlug;
++    const pageId = assetIdentity?.pageId || pageContext?.currentPageId;
++    const preferredName = String(currentProps.name || currentProps.caption || '').trim();
++    const downloaded = downloadEditorAsset(String(currentProps.url || ''), preferredName, spaceSlug, pageId);
++    onClose();
++    if (!downloaded) showToast('无法下载文件');
++  };
++
+   const handleDelete = async () => {
+     if (!blockId) return;
+     if (currentBlock?.type === 'database') {
+@@ -2635,6 +2677,13 @@ function DragHandleMenuContent({ onClose }: { onClose: () => void }) {
+         <span className="drag-handle-menu-item-label">创建副本</span>
+       </div>
+ 
++      {canDownloadBlock && (
++        <div className="drag-handle-menu-item" onClick={() => void handleDownloadBlock()}>
++          <span className="drag-handle-menu-item-icon"><DownloadIcon /></span>
++          <span className="drag-handle-menu-item-label">下载</span>
++        </div>
++      )}
++
+       {linkedPageId && (
+         <>
+           <div className="drag-handle-menu-item" onClick={() => void handleAddLinkedPageAsTodo(false)}>
+diff --git a/frontend/src/components/Editor/EditorPageContext.ts b/frontend/src/components/Editor/EditorPageContext.ts
+index 73e2b9d..e4b40fa 100644
+--- a/frontend/src/components/Editor/EditorPageContext.ts
++++ b/frontend/src/components/Editor/EditorPageContext.ts
+@@ -1,4 +1,5 @@
+ import type { Page } from '../../api/pages';
++import type { EditorAssetIdentity } from '../../utils/editorAssets';
+ 
+ export interface EditorPageNode {
+   id: string;
+@@ -17,6 +18,7 @@ export interface EditorPageContextValue {
+ }
+ 
+ const editorPageContexts = new WeakMap<object, EditorPageContextValue>();
++const editorAssetIdentities = new WeakMap<object, EditorAssetIdentity>();
+ 
+ export function setEditorPageContext(editor: object, context: EditorPageContextValue) {
+   editorPageContexts.set(editor, context);
+@@ -25,3 +27,11 @@ export function setEditorPageContext(editor: object, context: EditorPageContextV
+ export function getEditorPageContext(editor: object): EditorPageContextValue | undefined {
+   return editorPageContexts.get(editor);
+ }
++
++export function setEditorAssetIdentity(editor: object, identity: EditorAssetIdentity) {
++  editorAssetIdentities.set(editor, identity);
++}
++
++export function getEditorAssetIdentity(editor: object): EditorAssetIdentity | undefined {
++  return editorAssetIdentities.get(editor);
++}
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index e120b60..5cc1f68 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -21,6 +21,8 @@ import '@blocknote/react/style.css';
+ import { markdownToBlocks, blocksToMarkdown, needsToggleMarkdownMigration } from '../../utils/markdown';
+ import { blockNoteComponents, setBlockSelection, getSelectedBlockIds, normalizeSelectedBlockIds, isDragMenuOpen, setSyntheticDragHandleTarget, GROUP_ORDER, ColorListContent, findBlockDeep, SLASH_MENU_ENGLISH } from './BlockNoteComponents';
+ import { removeBlocksEnhanced } from './blockHelpers';
++import { setEditorAssetIdentity } from './EditorPageContext';
++import { downloadEditorAsset, resolveEditorAssetUrl } from '../../utils/editorAssets';
+ import { PageReferenceBlockSpec } from './PageReferenceBlock';
+ import { ControlledHeadingBlockSpec, ControlledToggleListItemBlockSpec } from './ControlledToggleBlocks';
+ import { flushToggleStateSaves, getToggleExpanded, hydratePageToggleStates, setToggleEditorContext } from './toggleStateStore';
+@@ -676,34 +678,6 @@ function normalizeSyncedBlockSelection(
+   return uniqueIds.filter((id) => selected.has(id));
+ }
+ 
+-function resolvePageAssetUrl(rawUrl: string | undefined, spaceSlug?: string, pageId?: string): string {
+-  const url = String(rawUrl || '').trim();
+-  if (!url) return '';
+-  if (
+-    url.startsWith('/api/') ||
+-    url.startsWith('http://') ||
+-    url.startsWith('https://') ||
+-    url.startsWith('blob:') ||
+-    url.startsWith('data:')
+-  ) {
+-    return url;
+-  }
+-  if (!spaceSlug || !pageId) return url;
+-
+-  let assetPath = url;
+-  if (assetPath.startsWith('./_assets/')) {
+-    assetPath = assetPath.slice('./_assets/'.length);
+-  } else if (assetPath.startsWith('_assets/')) {
+-    assetPath = assetPath.slice('_assets/'.length);
+-  } else if (assetPath.startsWith('/_assets/')) {
+-    assetPath = assetPath.slice('/_assets/'.length);
+-  } else if (assetPath.startsWith('/')) {
+-    return assetPath;
+-  }
+-
+-  return `/api/spaces/${spaceSlug}/pages/${pageId}/assets/${assetPath}`;
+-}
+-
+ function createDefaultInternalPageIcon() {
+   const svgNS = 'http://www.w3.org/2000/svg';
+   const svg = document.createElementNS(svgNS, 'svg');
+@@ -2860,6 +2834,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+   } as any);
+   editorInstanceRef.current = editor;
+   setToggleEditorContext(editor, identityRef.current);
++  setEditorAssetIdentity(editor, identityRef.current);
+ 
+   // Wire up the editor ref for ToggleHeadingInputRules
+   useEffect(() => {
+@@ -3225,14 +3200,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+   const downloadImageBlock = useCallback((blockId: string) => {
+     const block = getBlockById(blockId);
+     const { spaceSlug, pageId } = identityRef.current;
+-    const url = resolvePageAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
+-    if (!url) return;
+-    const link = document.createElement('a');
+-    link.href = url;
+-    link.download = (block?.props as any)?.name || 'image';
+-    document.body.appendChild(link);
+-    link.click();
+-    link.remove();
++    downloadEditorAsset((block?.props as any)?.url, (block?.props as any)?.name, spaceSlug, pageId);
+   }, [getBlockById]);
+ 
+   const duplicateImageBlock = useCallback((blockId: string) => {
+@@ -3253,7 +3221,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+   const openImageFullscreen = useCallback((blockId: string) => {
+     const block = getBlockById(blockId);
+     const { spaceSlug, pageId } = identityRef.current;
+-    const url = resolvePageAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
++    const url = resolveEditorAssetUrl((block?.props as any)?.url, spaceSlug, pageId);
+     if (!url) return;
+     setImageLightbox({
+       url,
+@@ -3308,7 +3276,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+         const block = getBlockById(blockId);
+         const blockProps = (block?.props as any) || {};
+         const currentAlignment = (blockProps.textAlignment || 'center') as 'left' | 'center' | 'right';
+-        const resolvedMediaUrl = resolvePageAssetUrl(blockProps.url, identityRef.current.spaceSlug, identityRef.current.pageId);
++        const resolvedMediaUrl = resolveEditorAssetUrl(blockProps.url, identityRef.current.spaceSlug, identityRef.current.pageId);
+         const wrapper = blockContent.querySelector('.bn-file-block-content-wrapper') as HTMLElement | null;
+         const mediaWrapper = blockContent.querySelector('.bn-visual-media-wrapper') as HTMLElement | null;
+         const imageEl = blockContent.querySelector('img.bn-visual-media') as HTMLImageElement | null;
+@@ -3629,7 +3597,7 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+           const block = findBlockDeep(editor.document, blockId!);
+           if (!block) return;
+           const { spaceSlug, pageId } = identityRef.current;
+-          const url = resolvePageAssetUrl((block.props as any)?.url, spaceSlug, pageId);
++          const url = resolveEditorAssetUrl((block.props as any)?.url, spaceSlug, pageId);
+           if (url) {
+             window.open(url, '_blank', 'noopener,noreferrer');
+           }
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index f2e7ae0..142a849 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -824,6 +824,10 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
+   height: 38px !important;
+ }
+ 
++.bn-side-menu[data-block-type="file"] {
++  height: 38px !important;
++}
++
+ /* SideMenu 按钮通用样式 — Notion: rgb(44,44,43), transparent bg, 4px radius */
+ .bn-side-menu .bn-button {
+   width: 24px !important;
+diff --git a/frontend/src/utils/editorAssets.ts b/frontend/src/utils/editorAssets.ts
+new file mode 100644
+index 0000000..9bbd0f7
+--- /dev/null
++++ b/frontend/src/utils/editorAssets.ts
+@@ -0,0 +1,69 @@
++export interface EditorAssetIdentity {
++  spaceSlug: string;
++  pageId: string;
++}
++
++export function resolveEditorAssetUrl(rawUrl: string | undefined, spaceSlug?: string, pageId?: string): string {
++  const url = String(rawUrl || '').trim();
++  if (!url) return '';
++  if (
++    url.startsWith('/api/') ||
++    url.startsWith('http://') ||
++    url.startsWith('https://') ||
++    url.startsWith('blob:') ||
++    url.startsWith('data:')
++  ) {
++    return url;
++  }
++  if (!spaceSlug || !pageId) return url;
++
++  let assetPath = url;
++  if (assetPath.startsWith('./_assets/')) {
++    assetPath = assetPath.slice('./_assets/'.length);
++  } else if (assetPath.startsWith('_assets/')) {
++    assetPath = assetPath.slice('_assets/'.length);
++  } else if (assetPath.startsWith('/_assets/')) {
++    assetPath = assetPath.slice('/_assets/'.length);
++  } else if (assetPath.startsWith('/')) {
++    return assetPath;
++  }
++
++  return `/api/spaces/${spaceSlug}/pages/${pageId}/assets/${assetPath}`;
++}
++
++function inferAssetFilename(rawUrl: string, preferredName?: string): string {
++  const name = String(preferredName || '').trim();
++  if (name) return name;
++  try {
++    const parsed = new URL(rawUrl, window.location.origin);
++    const filename = parsed.pathname.split('/').filter(Boolean).pop() || '';
++    return decodeURIComponent(filename) || 'download';
++  } catch {
++    return 'download';
++  }
++}
++
++export function downloadEditorAsset(rawUrl: string | undefined, preferredName: string | undefined, spaceSlug?: string, pageId?: string): boolean {
++  const url = resolveEditorAssetUrl(rawUrl, spaceSlug, pageId);
++  if (!url) return false;
++  const isSameOrigin = (() => {
++    if (url.startsWith('blob:') || url.startsWith('data:')) return true;
++    try {
++      return new URL(url, window.location.origin).origin === window.location.origin;
++    } catch {
++      return false;
++    }
++  })();
++
++  const link = document.createElement('a');
++  link.href = url;
++  link.download = inferAssetFilename(String(rawUrl || ''), preferredName);
++  if (!isSameOrigin) {
++    link.target = '_blank';
++    link.rel = 'noopener noreferrer';
++  }
++  document.body.appendChild(link);
++  link.click();
++  link.remove();
++  return true;
++}

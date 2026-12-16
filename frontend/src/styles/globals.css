@@ -824,6 +824,10 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
   height: 38px !important;
 }
 
+.bn-side-menu[data-block-type="file"] {
+  height: 38px !important;
+}
+
 /* SideMenu 按钮通用样式 — Notion: rgb(44,44,43), transparent bg, 4px radius */
 .bn-side-menu .bn-button {
   width: 24px !important;
