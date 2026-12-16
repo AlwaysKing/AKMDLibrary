@@ -1,0 +1,9 @@
+M  docs/FORMATS.md
+M  frontend/src/components/Editor/BlockNoteComponents.tsx
+A  frontend/src/components/Editor/InlineCheckbox.tsx
+M  frontend/src/components/Editor/PageEditor.tsx
+M  frontend/src/styles/globals.css
+A  frontend/src/utils/inlineCheckbox.ts
+M  frontend/src/utils/markdown.ts
+?? .patches/pre-commit-inline-checkbox-slash-20261216-235152-status.txt
+?? .patches/pre-commit-inline-checkbox-slash-20261216-235152.patch

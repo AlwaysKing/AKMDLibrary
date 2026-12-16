@@ -456,6 +456,7 @@ function hello() {
 | 链接 | `[text](url)` | `[Google](https://google.com)` |
 | 提及（@页面） | `[mention:UUID](UUID)`（系统内部生成，含零宽前缀） | 一般不要手写，由编辑器 @ 触发 |
 | 颜色 / 删除线 / 下划线 | `<span text-color="..." bg-color="..." strike="true" underline="true">text</span>` | `<span text-color="red" underline="true">红字下划线</span>` |
+| 行内 checkbox | `<inline-checkbox checked="true\|false" />` | `确认 <inline-checkbox checked="false" /> 后继续` |
 
 注意：
 
@@ -463,6 +464,7 @@ function hello() {
 - `<span>` 的属性都是可选的，但至少要有 1 个属性才会被保留。
 - `<span>` 内部还可以嵌套粗体 / 斜体 / 代码 / 链接，例如 `<span text-color="blue">蓝色 **粗体**</span>`。
 - 提及链接用零宽字符前缀（U+200B U+200B）+ UUID 作为链接文本来识别；手写不推荐，应通过编辑器的 `@` 命令生成。
+- 行内 checkbox 是自闭合原子控件，不承载文本；`checked` 只能是 `"true"` 或 `"false"`。它通常由句子中的斜杠命令插入。
 
 ---
 

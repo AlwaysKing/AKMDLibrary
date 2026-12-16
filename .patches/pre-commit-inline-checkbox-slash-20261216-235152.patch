@@ -1,0 +1,443 @@
+diff --git a/docs/FORMATS.md b/docs/FORMATS.md
+index 383e6ec..3d4387f 100644
+--- a/docs/FORMATS.md
++++ b/docs/FORMATS.md
+@@ -456,6 +456,7 @@ function hello() {
+ | 链接 | `[text](url)` | `[Google](https://google.com)` |
+ | 提及（@页面） | `[mention:UUID](UUID)`（系统内部生成，含零宽前缀） | 一般不要手写，由编辑器 @ 触发 |
+ | 颜色 / 删除线 / 下划线 | `<span text-color="..." bg-color="..." strike="true" underline="true">text</span>` | `<span text-color="red" underline="true">红字下划线</span>` |
++| 行内 checkbox | `<inline-checkbox checked="true\|false" />` | `确认 <inline-checkbox checked="false" /> 后继续` |
+ 
+ 注意：
+ 
+@@ -463,6 +464,7 @@ function hello() {
+ - `<span>` 的属性都是可选的，但至少要有 1 个属性才会被保留。
+ - `<span>` 内部还可以嵌套粗体 / 斜体 / 代码 / 链接，例如 `<span text-color="blue">蓝色 **粗体**</span>`。
+ - 提及链接用零宽字符前缀（U+200B U+200B）+ UUID 作为链接文本来识别；手写不推荐，应通过编辑器的 `@` 命令生成。
++- 行内 checkbox 是自闭合原子控件，不承载文本；`checked` 只能是 `"true"` 或 `"false"`。它通常由句子中的斜杠命令插入。
+ 
+ ---
+ 
+diff --git a/frontend/src/components/Editor/BlockNoteComponents.tsx b/frontend/src/components/Editor/BlockNoteComponents.tsx
+index e1974e3..270b8c3 100644
+--- a/frontend/src/components/Editor/BlockNoteComponents.tsx
++++ b/frontend/src/components/Editor/BlockNoteComponents.tsx
+@@ -1083,7 +1083,7 @@ const ToolbarSelect: React.FC<{
+ // ==================== Suggestion Menu ====================
+ 
+ // Desired group order — must match PageEditor's customZh group names
+-export const GROUP_ORDER = ['基础区块', '高级区块', '列表', '媒体', '其他'];
++export const GROUP_ORDER = ['基础区块', '高级区块', '列表', '媒体', '行内元素', '其他'];
+ 
+ const SuggestionMenuRoot: React.FC<{
+   id?: string;
+@@ -1293,6 +1293,7 @@ export const SLASH_MENU_ENGLISH: Record<string, string> = {
+   page_break: 'Page Break',
+   subpage: 'Subpage',
+   columns: 'Columns',
++  inline_checkbox: 'Inline Checkbox',
+ };
+ 
+ const SuggestionMenuItem: React.FC<{
+diff --git a/frontend/src/components/Editor/InlineCheckbox.tsx b/frontend/src/components/Editor/InlineCheckbox.tsx
+new file mode 100644
+index 0000000..0ca5fe0
+--- /dev/null
++++ b/frontend/src/components/Editor/InlineCheckbox.tsx
+@@ -0,0 +1,60 @@
++import { createReactInlineContentSpec } from '@blocknote/react';
++
++const CheckIcon = () => (
++  <svg viewBox="0 0 12 12" aria-hidden="true">
++    <path d="M2.5 6.2 5 8.7l4.5-4.9" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
++  </svg>
++);
++
++export const InlineCheckboxSpec = createReactInlineContentSpec({
++  type: 'inlineCheckbox',
++  content: 'none',
++  propSchema: {
++    checked: {
++      default: false,
++    },
++  },
++}, {
++  render: ({ inlineContent, updateInlineContent, editor, contentRef }) => {
++    const checked = Boolean(inlineContent.props.checked);
++    const editable = editor.isEditable;
++    return (
++      <span
++        className={`ak-inline-checkbox${checked ? ' is-checked' : ''}${editable ? '' : ' is-readonly'}`}
++        role="checkbox"
++        aria-checked={checked}
++        aria-label={checked ? '取消勾选' : '勾选'}
++        contentEditable={false}
++        tabIndex={editable ? 0 : -1}
++        title={checked ? '取消勾选' : '勾选'}
++        onMouseDown={(event) => {
++          event.preventDefault();
++          event.stopPropagation();
++        }}
++        onClick={(event) => {
++          event.preventDefault();
++          event.stopPropagation();
++          if (!editable) return;
++          updateInlineContent({
++            type: 'inlineCheckbox',
++            props: { checked: !checked },
++          });
++        }}
++        onKeyDown={(event) => {
++          if (!editable || (event.key !== ' ' && event.key !== 'Enter')) return;
++          event.preventDefault();
++          event.stopPropagation();
++          updateInlineContent({
++            type: 'inlineCheckbox',
++            props: { checked: !checked },
++          });
++        }}
++      >
++        <span className="ak-inline-checkbox-visual">
++          {checked && <CheckIcon />}
++        </span>
++        <span ref={contentRef} className="ak-inline-checkbox-content" />
++      </span>
++    );
++  },
++});
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index 5cc1f68..c2f17f6 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -10,6 +10,7 @@ import LinkPreviewCard from './LinkPreviewCard';
+ import {
+   BlockNoteSchema,
+   defaultBlockSpecs,
++  defaultInlineContentSpecs,
+   createCodeBlockSpec,
+   blockToNode,
+   updateBlock as updateBlockInTr,
+@@ -36,6 +37,7 @@ import { SubpageBlockSpec } from './SubpageBlock';
+ import { ColumnListBlockSpec, ColumnBlockSpec, redistributeColumnRatios, redistributeColumnRatiosFromWidths, updateColumnListRatios } from './ColumnListBlock';
+ import { MarkBlockSpec } from './MarkBlock';
+ import { FileContentBlockSpec, isFileContentHydrating } from './FileContentBlock';
++import { InlineCheckboxSpec } from './InlineCheckbox';
+ import { DatabaseBlockSpec } from './DatabaseBlock';
+ import { SyncedBlockSourceSpec, SyncedBlockMirrorSpec, flushPendingSyncedBlockSaves, isPageChangeSuppressed } from './SyncedBlock';
+ import { SyncedBlockPasteDialog } from './SyncedBlockPasteDialog';
+@@ -63,6 +65,7 @@ import { showToast } from '../Toast';
+ import { getCodeThemeRegistration, normalizeCodeTheme, type CodeThemeValue } from '../../utils/codeTheme';
+ import { normalizeInternalPageLink, parseInternalPageLink } from '../../utils/internalLinks';
+ import { isDesktopRuntime } from '../../utils/desktopRuntime';
++import { isSlashInsideUrl } from '../../utils/inlineCheckbox';
+ 
+ // Supported languages for code block syntax highlighting
+ // Keys must match Shiki bundled language IDs (https://shiki.style/languages)
+@@ -143,6 +146,10 @@ function createEditorSchema(codeTheme: CodeThemeValue) {
+       syncedBlockSource: SyncedBlockSourceSpec(),
+       syncedBlockMirror: SyncedBlockMirrorSpec(),
+     },
++    inlineContentSpecs: {
++      ...defaultInlineContentSpecs,
++      inlineCheckbox: InlineCheckboxSpec,
++    },
+   });
+ }
+ 
+@@ -727,6 +734,7 @@ const customZh = {
+     bullet_list: { ...zh.slash_menu.bullet_list, group: '列表' },
+     check_list: { ...zh.slash_menu.check_list, group: '列表' },
+     paragraph: { ...zh.slash_menu.paragraph, group: '基础区块' },
++    emoji: { ...zh.slash_menu.emoji, group: '行内元素' },
+   },
+ };
+ 
+@@ -1028,6 +1036,7 @@ function getCustomSlashMenuItems(editor: any, onRequestSyncedBlockReference: (re
+       },
+     },
+   ];
++  allItems.push(createInlineCheckboxSlashItem(editor));
+   // Sort by GROUP_ORDER so visual order matches array index (fixes keyboard navigation)
+   allItems.sort((a: any, b: any) => {
+     const aIdx = GROUP_ORDER.indexOf(a.group);
+@@ -1040,6 +1049,49 @@ function getCustomSlashMenuItems(editor: any, onRequestSyncedBlockReference: (re
+   return allItems;
+ }
+ 
++function createInlineCheckboxSlashItem(editor: any) {
++  return {
++    title: '行内 checkbox',
++    subtext: '插入到当前文字位置',
++    key: 'inline_checkbox',
++    aliases: ['inline checkbox', 'inline-checkbox', 'checkbox', '行内 checkbox', '行内复选框', '复选框'],
++    group: '行内元素',
++    icon: (
++      <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
++        <rect x="3" y="3" width="12" height="12" rx="2.5" />
++        <path d="m5.8 9.1 2 2 4.4-4.5" />
++      </svg>
++    ),
++    onItemClick: () => {
++      editor.insertInlineContent([
++        { type: 'inlineCheckbox', props: { checked: false } },
++      ], { updateSelection: true });
++      editor.focus();
++    },
++  };
++}
++
++function getInlineSlashMenuItems(editor: any) {
++  const emojiItem = getDefaultReactSlashMenuItems(editor).find((item: any) => item.key === 'emoji');
++  return [
++    ...(emojiItem ? [emojiItem] : []),
++    createInlineCheckboxSlashItem(editor),
++  ];
++}
++
++function isInlineSlashContext(editor: any, query: string): boolean {
++  const selection = editor._tiptapEditor?.state?.selection || editor.prosemirrorView?.state?.selection;
++  if (!selection?.empty) return false;
++  const $from = selection.$from;
++  const triggerLength = query.length + 1;
++  if ($from.parentOffset < triggerLength) return false;
++  const triggerPos = $from.pos - triggerLength;
++  const wasEmptyBlock = triggerPos === $from.start()
++    && $from.parentOffset === triggerLength
++    && $from.parent.content.size === triggerLength;
++  return !wasEmptyBlock;
++}
++
+ function getSlashMenuEnglish(item: any): string {
+   const english = SLASH_MENU_ENGLISH[item.key];
+   if (english) return english;
+@@ -1054,8 +1106,13 @@ function filterSlashMenuItems(items: any[], query: string) {
+   if (!trimmedQuery) return items;
+ 
+   return items.filter((item) => {
+-    const english = getSlashMenuEnglish(item).toLowerCase();
+-    return english.includes(trimmedQuery);
++    const candidates = [
++      getSlashMenuEnglish(item),
++      item.title,
++      item.subtext,
++      ...(Array.isArray(item.aliases) ? item.aliases : []),
++    ];
++    return candidates.some((value) => String(value || '').toLowerCase().includes(trimmedQuery));
+   });
+ }
+ 
+@@ -8668,12 +8725,18 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
+                 triggerCharacter="/"
+                 shouldOpen={(tr) => {
+                   const { $from, from, to } = tr.selection;
+-                  return from === to
+-                    && $from.parent.isTextblock
+-                    && !$from.parent.type.spec.code
+-                    && $from.parent.content.size === 0;
++                  if (from !== to || !$from.parent.isTextblock || $from.parent.type.spec.code) {
++                    return false;
++                  }
++                  const textBeforeCursor = $from.parent.textBetween(0, $from.parentOffset, '\n');
++                  return !isSlashInsideUrl(`${textBeforeCursor}/`);
++                }}
++                getItems={async (query: string) => {
++                  const items = isInlineSlashContext(editor, query)
++                    ? getInlineSlashMenuItems(editor)
++                    : getCustomSlashMenuItems(editor, setSyncedReferenceRequest);
++                  return filterSlashMenuItems(items, query);
+                 }}
+-                getItems={async (query: string) => filterSlashMenuItems(getCustomSlashMenuItems(editor, setSyncedReferenceRequest), query)}
+               />
+             )}
+           </BlockNoteViewRaw>
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index 142a849..e8d9efc 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -2681,6 +2681,87 @@ th.visual-cell-selected::after {
+   user-select: none !important;
+ }
+ 
++/* Inline checkbox — atomic control embedded in editable text */
++.bn-editor .bn-ic-react-node-view-renderer:has(.ak-inline-checkbox) {
++  display: inline-flex !important;
++  align-items: center !important;
++  justify-content: center !important;
++  vertical-align: middle !important;
++  line-height: 1 !important;
++}
++
++.bn-editor .bn-inline-content-section[data-inline-content-type="inlineCheckbox"] {
++  display: inline-flex !important;
++  align-items: center !important;
++  justify-content: center !important;
++  vertical-align: middle !important;
++  line-height: 1 !important;
++}
++
++.ak-inline-checkbox {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: 0 0 auto;
++  width: 1.125em;
++  height: 1.125em;
++  margin: 0 0.125em;
++  padding: 0;
++  color: #ffffff;
++  line-height: 0;
++  transform: translateY(-0.06em);
++  cursor: pointer;
++  user-select: none;
++  outline: none;
++}
++
++.bn-editor .bn-block-content[data-content-type="heading"]:not([data-level]) .ak-inline-checkbox {
++  font-size: 0.84em;
++}
++
++.ak-inline-checkbox-visual {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  box-sizing: border-box;
++  width: 0.875em;
++  height: 0.875em;
++  border: clamp(1.5px, 0.09em, 2px) solid rgba(55, 53, 47, 0.46);
++  border-radius: min(0.1875em, 5px);
++  background: transparent;
++  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
++}
++
++.ak-inline-checkbox-visual svg {
++  display: block;
++  width: 0.6875em;
++  height: 0.6875em;
++}
++
++.ak-inline-checkbox:hover .ak-inline-checkbox-visual {
++  border-color: rgba(55, 53, 47, 0.72);
++  background: rgba(55, 53, 47, 0.06);
++}
++
++.ak-inline-checkbox.is-checked .ak-inline-checkbox-visual {
++  border-color: #2383e2;
++  background: #2383e2;
++}
++
++.ak-inline-checkbox.is-checked:hover .ak-inline-checkbox-visual {
++  border-color: #1f74c8;
++  background: #1f74c8;
++}
++
++.ak-inline-checkbox:focus-visible .ak-inline-checkbox-visual {
++  box-shadow: 0 0 0 2px rgba(35, 131, 226, 0.28);
++}
++
++.ak-inline-checkbox.is-readonly {
++  cursor: default;
++  opacity: 0.72;
++}
++
+ /* Empty toggle — gray arrow (no children = no .bn-block-group) */
+ .bn-block-outer:has(.bn-toggle-wrapper):not(:has(.bn-block-group)) .bn-toggle-button {
+   color: rgba(55, 53, 47, 0.3);
+diff --git a/frontend/src/utils/inlineCheckbox.ts b/frontend/src/utils/inlineCheckbox.ts
+new file mode 100644
+index 0000000..5e4c724
+--- /dev/null
++++ b/frontend/src/utils/inlineCheckbox.ts
+@@ -0,0 +1,45 @@
++const URL_TOKEN_CHAR_RE = /[A-Za-z0-9\-._~:/?#@!$&'*+,;=%()]/;
++const PARTIAL_SCHEME_URL_RE = /^[a-z][a-z0-9+.-]+:\/{1,2}$/i;
++const SCHEME_URL_RE = /^[a-z][a-z0-9+.-]+:\/\/.*$/i;
++const SSH_URL_RE = /^[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,}:[^\s]*$/i;
++const LOCAL_URL_RE = /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:[/?#].*)?$/i;
++const DOMAIN_URL_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|cn|net|org|io|dev|app|co|gov|edu|ai|me|cc|info|xyz|top|site|online|tech|cloud|wiki|tv|biz|pro|local)(?::\d{1,5})?(?:[/?#].*)?$/i;
++
++export function isSlashInsideUrl(textBeforeCursor: string): boolean {
++  const text = String(textBeforeCursor || '');
++  if (!text.endsWith('/')) return false;
++
++  let start = text.length;
++  while (start > 0 && URL_TOKEN_CHAR_RE.test(text[start - 1])) {
++    start--;
++  }
++  const token = text.slice(start);
++  if (!token || token === '/') return false;
++  const normalizedToken = token.replace(/^\(+/, '');
++  if (PARTIAL_SCHEME_URL_RE.test(normalizedToken) || SSH_URL_RE.test(normalizedToken)) return true;
++  if (SCHEME_URL_RE.test(normalizedToken)) {
++    let parenthesisDepth = 0;
++    for (const char of normalizedToken) {
++      if (char === '(') parenthesisDepth++;
++      if (char === ')') parenthesisDepth--;
++      if (parenthesisDepth < 0) return false;
++    }
++    return true;
++  }
++
++  const withoutProtocolSlash = normalizedToken.startsWith('//') ? normalizedToken.slice(2) : normalizedToken;
++  return LOCAL_URL_RE.test(withoutProtocolSlash) || DOMAIN_URL_RE.test(withoutProtocolSlash);
++}
++
++export function parseInlineCheckboxTag(text: string, index: number): { checked: boolean; length: number } | null {
++  const match = text.slice(index).match(/^<inline-checkbox\s+checked="(true|false)"\s*\/>/);
++  if (!match) return null;
++  return {
++    checked: match[1] === 'true',
++    length: match[0].length,
++  };
++}
++
++export function serializeInlineCheckboxMarkdown(checked: boolean): string {
++  return `<inline-checkbox checked="${checked ? 'true' : 'false'}" />`;
++}
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index 721b000..04e94b7 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -1,4 +1,5 @@
+ import { PartialBlock } from '@blocknote/core';
++import { parseInlineCheckboxTag, serializeInlineCheckboxMarkdown } from './inlineCheckbox';
+ 
+ const BLOCK_ANCHOR_PREFIX = 'akb_';
+ const BLOCK_ANCHOR_COMMENT_RE = /^<!--\s*ak-block-anchor:\s*id="?(akb_[a-zA-Z0-9_-]+)"?\s*-->$/;
+@@ -938,6 +939,17 @@ function parseInlineFormatting(text: string): any[] {
+   let i = 0;
+ 
+   while (i < text.length) {
++    const inlineCheckbox = parseInlineCheckboxTag(text, i);
++    if (inlineCheckbox) {
++      if (current) {
++        content.push({ type: 'text', text: current, styles: {} });
++        current = '';
++      }
++      content.push({ type: 'inlineCheckbox', props: { checked: inlineCheckbox.checked } });
++      i += inlineCheckbox.length;
++      continue;
++    }
++
+     // Bold
+     if (text.substr(i, 2) === '**') {
+       if (current) {
+@@ -1008,6 +1020,8 @@ function parseInlineFormatting(text: string): any[] {
+           for (const ic of innerContent) {
+             if (typeof ic === 'string') {
+               content.push({ type: 'text', text: ic, styles: { ...styles } });
++            } else if (ic.type === 'inlineCheckbox') {
++              content.push(ic);
+             } else {
+               content.push({ ...ic, styles: { ...styles, ...(ic.styles || {}) } });
+             }
+@@ -1478,6 +1492,10 @@ function getFormattedText(content: any): string {
+       .map((c) => {
+         if (typeof c === 'string') return c;
+ 
++        if (c.type === 'inlineCheckbox') {
++          return serializeInlineCheckboxMarkdown(Boolean(c.props?.checked));
++        }
++
+         // BlockNote native link format: { type: 'link', href, content: [...] }
+         if (c.type === 'link' && c.href) {
+           const innerText = getFormattedText(c.content);

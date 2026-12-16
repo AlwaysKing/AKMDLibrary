@@ -1083,7 +1083,7 @@ const ToolbarSelect: React.FC<{
 // ==================== Suggestion Menu ====================
 
 // Desired group order — must match PageEditor's customZh group names
-export const GROUP_ORDER = ['基础区块', '高级区块', '列表', '媒体', '其他'];
+export const GROUP_ORDER = ['基础区块', '高级区块', '列表', '媒体', '行内元素', '其他'];
 
 const SuggestionMenuRoot: React.FC<{
   id?: string;
@@ -1293,6 +1293,7 @@ export const SLASH_MENU_ENGLISH: Record<string, string> = {
   page_break: 'Page Break',
   subpage: 'Subpage',
   columns: 'Columns',
+  inline_checkbox: 'Inline Checkbox',
 };
 
 const SuggestionMenuItem: React.FC<{

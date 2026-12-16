@@ -1,4 +1,5 @@
 import { PartialBlock } from '@blocknote/core';
+import { parseInlineCheckboxTag, serializeInlineCheckboxMarkdown } from './inlineCheckbox';
 
 const BLOCK_ANCHOR_PREFIX = 'akb_';
 const BLOCK_ANCHOR_COMMENT_RE = /^<!--\s*ak-block-anchor:\s*id="?(akb_[a-zA-Z0-9_-]+)"?\s*-->$/;
@@ -938,6 +939,17 @@ function parseInlineFormatting(text: string): any[] {
   let i = 0;
 
   while (i < text.length) {
+    const inlineCheckbox = parseInlineCheckboxTag(text, i);
+    if (inlineCheckbox) {
+      if (current) {
+        content.push({ type: 'text', text: current, styles: {} });
+        current = '';
+      }
+      content.push({ type: 'inlineCheckbox', props: { checked: inlineCheckbox.checked } });
+      i += inlineCheckbox.length;
+      continue;
+    }
+
     // Bold
     if (text.substr(i, 2) === '**') {
       if (current) {
@@ -1008,6 +1020,8 @@ function parseInlineFormatting(text: string): any[] {
           for (const ic of innerContent) {
             if (typeof ic === 'string') {
               content.push({ type: 'text', text: ic, styles: { ...styles } });
+            } else if (ic.type === 'inlineCheckbox') {
+              content.push(ic);
             } else {
               content.push({ ...ic, styles: { ...styles, ...(ic.styles || {}) } });
             }
@@ -1477,6 +1491,10 @@ function getFormattedText(content: any): string {
     return content
       .map((c) => {
         if (typeof c === 'string') return c;
+
+        if (c.type === 'inlineCheckbox') {
+          return serializeInlineCheckboxMarkdown(Boolean(c.props?.checked));
+        }
 
         // BlockNote native link format: { type: 'link', href, content: [...] }
         if (c.type === 'link' && c.href) {

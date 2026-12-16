@@ -10,6 +10,7 @@ import LinkPreviewCard from './LinkPreviewCard';
 import {
   BlockNoteSchema,
   defaultBlockSpecs,
+  defaultInlineContentSpecs,
   createCodeBlockSpec,
   blockToNode,
   updateBlock as updateBlockInTr,
@@ -36,6 +37,7 @@ import { SubpageBlockSpec } from './SubpageBlock';
 import { ColumnListBlockSpec, ColumnBlockSpec, redistributeColumnRatios, redistributeColumnRatiosFromWidths, updateColumnListRatios } from './ColumnListBlock';
 import { MarkBlockSpec } from './MarkBlock';
 import { FileContentBlockSpec, isFileContentHydrating } from './FileContentBlock';
+import { InlineCheckboxSpec } from './InlineCheckbox';
 import { DatabaseBlockSpec } from './DatabaseBlock';
 import { SyncedBlockSourceSpec, SyncedBlockMirrorSpec, flushPendingSyncedBlockSaves, isPageChangeSuppressed } from './SyncedBlock';
 import { SyncedBlockPasteDialog } from './SyncedBlockPasteDialog';
@@ -63,6 +65,7 @@ import { showToast } from '../Toast';
 import { getCodeThemeRegistration, normalizeCodeTheme, type CodeThemeValue } from '../../utils/codeTheme';
 import { normalizeInternalPageLink, parseInternalPageLink } from '../../utils/internalLinks';
 import { isDesktopRuntime } from '../../utils/desktopRuntime';
+import { isSlashInsideUrl } from '../../utils/inlineCheckbox';
 
 // Supported languages for code block syntax highlighting
 // Keys must match Shiki bundled language IDs (https://shiki.style/languages)
@@ -142,6 +145,10 @@ function createEditorSchema(codeTheme: CodeThemeValue) {
       database: DatabaseBlockSpec(),
       syncedBlockSource: SyncedBlockSourceSpec(),
       syncedBlockMirror: SyncedBlockMirrorSpec(),
+    },
+    inlineContentSpecs: {
+      ...defaultInlineContentSpecs,
+      inlineCheckbox: InlineCheckboxSpec,
     },
   });
 }
@@ -727,6 +734,7 @@ const customZh = {
     bullet_list: { ...zh.slash_menu.bullet_list, group: '列表' },
     check_list: { ...zh.slash_menu.check_list, group: '列表' },
     paragraph: { ...zh.slash_menu.paragraph, group: '基础区块' },
+    emoji: { ...zh.slash_menu.emoji, group: '行内元素' },
   },
 };
 
@@ -1028,6 +1036,7 @@ function getCustomSlashMenuItems(editor: any, onRequestSyncedBlockReference: (re
       },
     },
   ];
+  allItems.push(createInlineCheckboxSlashItem(editor));
   // Sort by GROUP_ORDER so visual order matches array index (fixes keyboard navigation)
   allItems.sort((a: any, b: any) => {
     const aIdx = GROUP_ORDER.indexOf(a.group);
@@ -1038,6 +1047,49 @@ function getCustomSlashMenuItems(editor: any, onRequestSyncedBlockReference: (re
     return 0; // stable sort preserves intra-group order
   });
   return allItems;
+}
+
+function createInlineCheckboxSlashItem(editor: any) {
+  return {
+    title: '行内 checkbox',
+    subtext: '插入到当前文字位置',
+    key: 'inline_checkbox',
+    aliases: ['inline checkbox', 'inline-checkbox', 'checkbox', '行内 checkbox', '行内复选框', '复选框'],
+    group: '行内元素',
+    icon: (
+      <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="3" y="3" width="12" height="12" rx="2.5" />
+        <path d="m5.8 9.1 2 2 4.4-4.5" />
+      </svg>
+    ),
+    onItemClick: () => {
+      editor.insertInlineContent([
+        { type: 'inlineCheckbox', props: { checked: false } },
+      ], { updateSelection: true });
+      editor.focus();
+    },
+  };
+}
+
+function getInlineSlashMenuItems(editor: any) {
+  const emojiItem = getDefaultReactSlashMenuItems(editor).find((item: any) => item.key === 'emoji');
+  return [
+    ...(emojiItem ? [emojiItem] : []),
+    createInlineCheckboxSlashItem(editor),
+  ];
+}
+
+function isInlineSlashContext(editor: any, query: string): boolean {
+  const selection = editor._tiptapEditor?.state?.selection || editor.prosemirrorView?.state?.selection;
+  if (!selection?.empty) return false;
+  const $from = selection.$from;
+  const triggerLength = query.length + 1;
+  if ($from.parentOffset < triggerLength) return false;
+  const triggerPos = $from.pos - triggerLength;
+  const wasEmptyBlock = triggerPos === $from.start()
+    && $from.parentOffset === triggerLength
+    && $from.parent.content.size === triggerLength;
+  return !wasEmptyBlock;
 }
 
 function getSlashMenuEnglish(item: any): string {
@@ -1054,8 +1106,13 @@ function filterSlashMenuItems(items: any[], query: string) {
   if (!trimmedQuery) return items;
 
   return items.filter((item) => {
-    const english = getSlashMenuEnglish(item).toLowerCase();
-    return english.includes(trimmedQuery);
+    const candidates = [
+      getSlashMenuEnglish(item),
+      item.title,
+      item.subtext,
+      ...(Array.isArray(item.aliases) ? item.aliases : []),
+    ];
+    return candidates.some((value) => String(value || '').toLowerCase().includes(trimmedQuery));
   });
 }
 
@@ -8668,12 +8725,18 @@ function PageEditorContent({ initialContent, pageIdentity, pageContext, onSyncSt
                 triggerCharacter="/"
                 shouldOpen={(tr) => {
                   const { $from, from, to } = tr.selection;
-                  return from === to
-                    && $from.parent.isTextblock
-                    && !$from.parent.type.spec.code
-                    && $from.parent.content.size === 0;
+                  if (from !== to || !$from.parent.isTextblock || $from.parent.type.spec.code) {
+                    return false;
+                  }
+                  const textBeforeCursor = $from.parent.textBetween(0, $from.parentOffset, '\n');
+                  return !isSlashInsideUrl(`${textBeforeCursor}/`);
                 }}
-                getItems={async (query: string) => filterSlashMenuItems(getCustomSlashMenuItems(editor, setSyncedReferenceRequest), query)}
+                getItems={async (query: string) => {
+                  const items = isInlineSlashContext(editor, query)
+                    ? getInlineSlashMenuItems(editor)
+                    : getCustomSlashMenuItems(editor, setSyncedReferenceRequest);
+                  return filterSlashMenuItems(items, query);
+                }}
               />
             )}
           </BlockNoteViewRaw>

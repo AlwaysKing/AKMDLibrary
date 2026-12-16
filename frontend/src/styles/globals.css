@@ -2681,6 +2681,87 @@ th.visual-cell-selected::after {
   user-select: none !important;
 }
 
+/* Inline checkbox — atomic control embedded in editable text */
+.bn-editor .bn-ic-react-node-view-renderer:has(.ak-inline-checkbox) {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  vertical-align: middle !important;
+  line-height: 1 !important;
+}
+
+.bn-editor .bn-inline-content-section[data-inline-content-type="inlineCheckbox"] {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  vertical-align: middle !important;
+  line-height: 1 !important;
+}
+
+.ak-inline-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 1.125em;
+  height: 1.125em;
+  margin: 0 0.125em;
+  padding: 0;
+  color: #ffffff;
+  line-height: 0;
+  transform: translateY(-0.06em);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.bn-editor .bn-block-content[data-content-type="heading"]:not([data-level]) .ak-inline-checkbox {
+  font-size: 0.84em;
+}
+
+.ak-inline-checkbox-visual {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 0.875em;
+  height: 0.875em;
+  border: clamp(1.5px, 0.09em, 2px) solid rgba(55, 53, 47, 0.46);
+  border-radius: min(0.1875em, 5px);
+  background: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.ak-inline-checkbox-visual svg {
+  display: block;
+  width: 0.6875em;
+  height: 0.6875em;
+}
+
+.ak-inline-checkbox:hover .ak-inline-checkbox-visual {
+  border-color: rgba(55, 53, 47, 0.72);
+  background: rgba(55, 53, 47, 0.06);
+}
+
+.ak-inline-checkbox.is-checked .ak-inline-checkbox-visual {
+  border-color: #2383e2;
+  background: #2383e2;
+}
+
+.ak-inline-checkbox.is-checked:hover .ak-inline-checkbox-visual {
+  border-color: #1f74c8;
+  background: #1f74c8;
+}
+
+.ak-inline-checkbox:focus-visible .ak-inline-checkbox-visual {
+  box-shadow: 0 0 0 2px rgba(35, 131, 226, 0.28);
+}
+
+.ak-inline-checkbox.is-readonly {
+  cursor: default;
+  opacity: 0.72;
+}
+
 /* Empty toggle — gray arrow (no children = no .bn-block-group) */
 .bn-block-outer:has(.bn-toggle-wrapper):not(:has(.bn-block-group)) .bn-toggle-button {
   color: rgba(55, 53, 47, 0.3);
