@@ -2,10 +2,12 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alwaysking/akmdlibrary/internal/model"
 	"github.com/alwaysking/akmdlibrary/internal/repository"
@@ -36,7 +38,8 @@ func newPublicPageServiceTest(t *testing.T) (*PublicPageService, *PageService, s
 	}
 	publicRepo := repository.NewPublicPageRepository(db.DB)
 	pageService := NewPageService(docsDir)
-	publicService := NewPublicPageService(publicRepo, spaceRepo, pageService, "test-secret")
+	databaseService := NewDatabaseService(docsDir)
+	publicService := NewPublicPageService(publicRepo, spaceRepo, pageService, databaseService, "test-secret")
 	return publicService, pageService, docsDir
 }
 
@@ -188,6 +191,156 @@ func TestPublicPagePasswordSessionsAndRepublish(t *testing.T) {
 	}
 }
 
+func TestPublicPageIncludesSanitizedDatabaseView(t *testing.T) {
+	publicService, pageService, docsDir := newPublicPageServiceTest(t)
+	databaseService := NewDatabaseService(docsDir)
+	root := createPublicPageTest(t, pageService, "数据库公开页", "")
+
+	database, err := databaseService.Create("docs", model.CreateDatabaseRequest{
+		Name: "任务数据库",
+		Icon: "📋",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(database.Columns) == 0 {
+		t.Fatal("created database has no columns")
+	}
+	secretColumn, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
+		Name:   "密钥",
+		Type:   "text",
+		Config: map[string]any{"secret": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	titleColumnID := database.Columns[0].ID
+	secretColumnID := ""
+	for _, column := range secretColumn.Columns {
+		if column.Name == "密钥" {
+			secretColumnID = column.ID
+			break
+		}
+	}
+	if secretColumnID == "" {
+		t.Fatal("secret column was not created")
+	}
+	hiddenDetail, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
+		Name: "隐藏列",
+		Type: "text",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hiddenColumnID := hiddenDetail.Columns[len(hiddenDetail.Columns)-1].ID
+	formulaDetail, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
+		Name:   "标题副本",
+		Type:   "formula",
+		Config: map[string]any{"formula": `concat("任务:", prop("` + titleColumnID + `"))`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	formulaColumnID := formulaDetail.Columns[len(formulaDetail.Columns)-1].ID
+	createdRow, err := databaseService.CreateRow("docs", database.ID, "tester", map[string]string{
+		titleColumnID:  "公开任务",
+		secretColumnID: "private-value",
+		hiddenColumnID: "hidden-value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := databaseService.CreateRow("docs", database.ID, "tester", map[string]string{
+		titleColumnID:  "被筛选任务",
+		secretColumnID: "another-private",
+		hiddenColumnID: "another-hidden",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	content := strings.Join([]string{
+		"# 数据库页面",
+		`<database src="` + database.ID + `" view="public-view" title="公开任务视图" icon="📋">`,
+		`<view id="public-view" type="table" name="公开视图" source="` + database.ID + `" show-source-title="true">`,
+		"<column>",
+		`<rule property="` + titleColumnID + `" width="180"/>`,
+		`<rule property="` + secretColumnID + `" width="140"/>`,
+		`<rule property="` + hiddenColumnID + `" hidden="true"/>`,
+		`<rule property="` + formulaColumnID + `" width="180"/>`,
+		"</column>",
+		`<source-filter op="and"><rule id="public-filter" property="` + titleColumnID + `" op="equals" value="公开任务"/></source-filter>`,
+		`<sort><rule id="public-sort" property="` + titleColumnID + `" dir="asc"/></sort>`,
+		"<limit>50</limit>",
+		"</view>",
+		`<view id="second-view" type="list" name="标题列表" source="` + database.ID + `">`,
+		"<column>",
+		`<rule property="` + titleColumnID + `" width="180"/>`,
+		"</column>",
+		"</view>",
+		"</database>",
+	}, "\n")
+	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := publicService.GetContent(settings.AccessKey, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Content, `<public-database data-key="database-1"></public-database>`) {
+		t.Fatalf("database block was not converted: %q", view.Content)
+	}
+	if strings.Contains(view.Content, database.ID) || strings.Contains(view.Content, createdRow.UUID) {
+		t.Fatalf("public content leaked database or row id: %q", view.Content)
+	}
+	publicDatabase, ok := view.Databases["database-1"]
+	if !ok {
+		t.Fatalf("public database payload missing: %#v", view.Databases)
+	}
+	if publicDatabase.Title != "公开任务视图" || publicDatabase.DefaultViewID != "public-view" {
+		t.Fatalf("unexpected public database: %#v", publicDatabase)
+	}
+	if len(publicDatabase.Views) != 2 {
+		t.Fatalf("public database view count = %d, want 2", len(publicDatabase.Views))
+	}
+	publicView := publicDatabase.Views[0]
+	if publicView.ViewMarkdown == "" {
+		t.Fatal("public database view markdown is empty")
+	}
+	if strings.Contains(publicView.ViewMarkdown, database.ID) {
+		t.Fatalf("view config leaked database id: %q", publicView.ViewMarkdown)
+	}
+	if strings.Contains(publicView.ViewMarkdown, "<source-filter") ||
+		strings.Contains(publicView.ViewMarkdown, "<sort>") ||
+		strings.Contains(publicView.ViewMarkdown, hiddenColumnID) {
+		t.Fatalf("view config retained server-applied or hidden rules: %q", publicView.ViewMarkdown)
+	}
+	if len(publicView.Rows) != 1 {
+		t.Fatalf("public database row count = %d, want 1", len(publicView.Rows))
+	}
+	if publicView.Rows[0].ID == createdRow.UUID {
+		t.Fatal("public database exposed the internal row id")
+	}
+	if publicView.Rows[0].Values[titleColumnID] != "公开任务" {
+		t.Fatalf("public database lost visible value: %#v", publicView.Rows[0].Values)
+	}
+	if publicView.Rows[0].Values[secretColumnID] != "••••••" {
+		t.Fatalf("public database exposed secret value: %#v", publicView.Rows[0].Values)
+	}
+	if publicView.Rows[0].Values[formulaColumnID] != "••••••" {
+		t.Fatalf("public database exposed a formula while secret columns exist: %#v", publicView.Rows[0].Values)
+	}
+	if _, leaked := publicView.Rows[0].Values[hiddenColumnID]; leaked {
+		t.Fatalf("public database included hidden column value: %#v", publicView.Rows[0].Values)
+	}
+	if strings.Contains(view.Content+publicView.ViewMarkdown, "private-value") {
+		t.Fatal("public database response contains a secret value")
+	}
+}
+
 func TestPublicPageEscapesUserAuthoredDirectives(t *testing.T) {
 	publicService, pageService, docsDir := newPublicPageServiceTest(t)
 	root := createPublicPageTest(t, pageService, "根页面", "")
@@ -235,5 +388,65 @@ func TestPublicPageEscapesUserAuthoredDirectives(t *testing.T) {
 	}
 	if _, err := pageService.GetAssetPath("docs", root.ID, "linked-secret.txt"); err == nil {
 		t.Fatal("public page asset symlink escape was accepted")
+	}
+}
+
+func TestPublicDatabaseFilterEdgeCases(t *testing.T) {
+	multiColumn := model.DatabaseColumn{ID: "tags", Type: "multi_select"}
+	row := publicDatabaseProjectedRow{
+		row:   model.DatabaseRow{Values: map[string]string{"tags": "[]"}},
+		props: map[string]any{"tags": "[]"},
+	}
+	if !matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
+		property: "tags",
+		op:       "is_empty",
+	}, multiColumn) {
+		t.Fatal("empty JSON multi-select value was not treated as empty")
+	}
+	if matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
+		property: "tags",
+		op:       "is_not_empty",
+	}, multiColumn) {
+		t.Fatal("empty JSON multi-select value was treated as non-empty")
+	}
+
+	now := time.Now()
+	today := fmt.Sprintf("%04d-%02d-%02d", now.Year(), now.Month(), now.Day())
+	dateColumn := model.DatabaseColumn{ID: "date", Type: "date"}
+	dateRow := publicDatabaseProjectedRow{
+		row:   model.DatabaseRow{Values: map[string]string{"date": today}},
+		props: map[string]any{"date": today},
+	}
+	if !matchesPublicDatabaseFilter(dateRow, publicDatabaseFilterRule{
+		property: "date",
+		op:       "relative_to_today",
+		value:    "this_month",
+	}, dateColumn) {
+		t.Fatal("this_month did not include today")
+	}
+	if matchesPublicDatabaseFilter(dateRow, publicDatabaseFilterRule{
+		property: "date",
+		op:       "relative_to_today",
+		value:    "last_month",
+	}, dateColumn) {
+		t.Fatal("last_month unexpectedly included today")
+	}
+	timestampRow := publicDatabaseProjectedRow{
+		row:   model.DatabaseRow{Values: map[string]string{"date": fmt.Sprint(now.Unix())}},
+		props: map[string]any{"date": fmt.Sprint(now.Unix())},
+	}
+	if !matchesPublicDatabaseFilter(timestampRow, publicDatabaseFilterRule{
+		property: "date",
+		op:       "equals",
+		value:    today,
+	}, dateColumn) {
+		t.Fatal("epoch timestamp was not normalized to the local calendar day")
+	}
+	if !matchesPublicDatabaseFilter(timestampRow, publicDatabaseFilterRule{
+		property: "date",
+		op:       "relative_to_today",
+		value:    "this_week",
+	}, dateColumn) {
+		t.Fatal("epoch timestamp was not included in this_week")
 	}
 }

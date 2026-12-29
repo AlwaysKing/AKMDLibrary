@@ -35,6 +35,27 @@ export interface PublicPageView {
     id: string;
     title: string;
   }>;
+  databases?: Record<string, PublicDatabaseData>;
+}
+
+export interface PublicDatabaseData {
+  title: string;
+  icon?: string;
+  default_view_id: string;
+  views: PublicDatabaseViewData[];
+}
+
+export interface PublicDatabaseViewData {
+  id: string;
+  type: string;
+  name: string;
+  icon?: string;
+  view_markdown: string;
+  columns: import('./databases').DatabaseColumn[];
+  rows: Array<{
+    id: string;
+    values: Record<string, string>;
+  }>;
 }
 
 export class PublicPageApiError extends Error {

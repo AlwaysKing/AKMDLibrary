@@ -83,12 +83,13 @@ function PublicPageShell({
 
 function PublicPageLoading() {
   return (
-    <PublicPageShell>
+    <div className="h-full overflow-y-auto bg-notion-bg text-notion-text">
+      <div className="h-11 border-b border-notion-border" aria-hidden="true" />
       <div className="flex items-center justify-center gap-2 py-24 text-sm text-notion-textSecondary">
         <Loader2 className="h-4 w-4 animate-spin" />
         正在加载公开页面
       </div>
-    </PublicPageShell>
+    </div>
   );
 }
 
@@ -329,6 +330,7 @@ export default function PublicPagePage() {
             <PublicContentRenderer
               content={page.content}
               resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
+              databases={page.databases}
             />
           </div>
         </div>

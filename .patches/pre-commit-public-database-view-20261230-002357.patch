@@ -1,0 +1,1753 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index b95ef9d..8508565 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -151,6 +151,7 @@ func New(cfg Config) (*App, error) {
+ 		publicPageRepo,
+ 		spaceRepo,
+ 		pageService,
++		databaseService,
+ 		cfg.JWTSecret,
+ 	)
+ 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
+diff --git a/backend/internal/model/public_page.go b/backend/internal/model/public_page.go
+index b25ad57..c05ea2f 100644
+--- a/backend/internal/model/public_page.go
++++ b/backend/internal/model/public_page.go
+@@ -47,6 +47,7 @@ type PublicPageView struct {
+ 	IconLarge     bool                       `json:"icon_large"`
+ 	CoverOffset   int                        `json:"cover_offset"`
+ 	Breadcrumb    []PublicPageBreadcrumbItem `json:"breadcrumb"`
++	Databases     map[string]PublicDatabase  `json:"databases,omitempty"`
+ }
+ 
+ type PublicPageBreadcrumbItem struct {
+@@ -54,6 +55,28 @@ type PublicPageBreadcrumbItem struct {
+ 	Title string `json:"title"`
+ }
+ 
++type PublicDatabase struct {
++	Title         string               `json:"title"`
++	Icon          string               `json:"icon,omitempty"`
++	DefaultViewID string               `json:"default_view_id"`
++	Views         []PublicDatabaseView `json:"views"`
++}
++
++type PublicDatabaseView struct {
++	ID           string              `json:"id"`
++	Type         string              `json:"type"`
++	Name         string              `json:"name"`
++	Icon         string              `json:"icon,omitempty"`
++	ViewMarkdown string              `json:"view_markdown"`
++	Columns      []DatabaseColumn    `json:"columns"`
++	Rows         []PublicDatabaseRow `json:"rows"`
++}
++
++type PublicDatabaseRow struct {
++	ID     string            `json:"id"`
++	Values map[string]string `json:"values"`
++}
++
+ type PublicPageUnlockResponse struct {
+ 	Unlocked bool `json:"unlocked"`
+ }
+diff --git a/backend/internal/service/public_page_service.go b/backend/internal/service/public_page_service.go
+index 1b0cb16..1c58411 100644
+--- a/backend/internal/service/public_page_service.go
++++ b/backend/internal/service/public_page_service.go
+@@ -6,10 +6,13 @@ import (
+ 	"crypto/sha256"
+ 	"database/sql"
+ 	"encoding/base64"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"html"
+ 	"path/filepath"
+ 	"regexp"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -18,6 +21,7 @@ import (
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/model"
+ 	"github.com/alwaysking/akmdlibrary/internal/repository"
++	"github.com/alwaysking/akmdlibrary/internal/service/formula"
+ )
+ 
+ var (
+@@ -38,7 +42,16 @@ var (
+ 	publicLegacySubpagePattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*subpage:([a-f0-9]{32})\s*-->[ \t]*$`)
+ 	publicPageRefPattern       = regexp.MustCompile(`(?m)^[ \t]*<page-ref\s+data-id="([a-f0-9]{32})"\s*></page-ref>[ \t]*$`)
+ 	publicLegacyPageRefPattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*pageref:([a-f0-9]{32})\s*-->[ \t]*$`)
+-	publicDatabasePattern      = regexp.MustCompile(`(?ms)^[ \t]*<database\b[^>]*>[ \t]*\n.*?^[ \t]*</database>[ \t]*$`)
++	publicDatabasePattern      = regexp.MustCompile(`(?ms)^[ \t]*<database\s+([^>]*)>[ \t]*\r?\n(.*?)^[ \t]*</database>[ \t]*$`)
++	publicViewPattern          = regexp.MustCompile(`(?s)<view\s+([^>]*)>(.*?)</view>`)
++	publicTagAttrPattern       = regexp.MustCompile(`([a-zA-Z_:][-a-zA-Z0-9_:.]*)="([^"]*)"`)
++	publicViewSourcePattern    = regexp.MustCompile(`(?i)(\s(?:source|src)=")[^"]*(")`)
++	publicViewColumnPattern    = regexp.MustCompile(`(?s)<column>.*?</column>`)
++	publicViewRulePattern      = regexp.MustCompile(`(?s)<rule\s+[^>]*?/>`)
++	publicViewFilterPattern    = regexp.MustCompile(`(?s)<source-filter\b[^>]*>.*?</source-filter>`)
++	publicViewAdvancedPattern  = regexp.MustCompile(`(?s)<advanced-filter\b[^>]*?/>`)
++	publicViewSortPattern      = regexp.MustCompile(`(?s)<sort>.*?</sort>`)
++	publicViewLimitPattern     = regexp.MustCompile(`(?s)<limit>\d+</limit>`)
+ 	publicSyncedMirrorPattern  = regexp.MustCompile(`(?m)^[ \t]*<sync-block\b[^>]*\/>[ \t]*$`)
+ 	publicSyncedSourcePattern  = regexp.MustCompile(`(?ms)^[ \t]*<sync-block\b[^>]*>[ \t]*\n.*?^[ \t]*</sync-block>[ \t]*$`)
+ 	publicFileContentPattern   = regexp.MustCompile(`(?m)^[ \t]*<content\s+file="[^"]*"\s+lang="[^"]*"\s*(?:/>|>.*?</content>)[ \t]*$`)
+@@ -49,27 +62,30 @@ var (
+ )
+ 
+ type PublicPageService struct {
+-	repo          *repository.PublicPageRepository
+-	spaceRepo     *repository.SpaceRepository
+-	pageService   *PageService
+-	secret        []byte
+-	unlockLimiter *LoginLimiter
+-	now           func() time.Time
++	repo            *repository.PublicPageRepository
++	spaceRepo       *repository.SpaceRepository
++	pageService     *PageService
++	databaseService *DatabaseService
++	secret          []byte
++	unlockLimiter   *LoginLimiter
++	now             func() time.Time
+ }
+ 
+ func NewPublicPageService(
+ 	repo *repository.PublicPageRepository,
+ 	spaceRepo *repository.SpaceRepository,
+ 	pageService *PageService,
++	databaseService *DatabaseService,
+ 	secret string,
+ ) *PublicPageService {
+ 	return &PublicPageService{
+-		repo:          repo,
+-		spaceRepo:     spaceRepo,
+-		pageService:   pageService,
+-		secret:        []byte(secret),
+-		unlockLimiter: NewLoginLimiter(),
+-		now:           time.Now,
++		repo:            repo,
++		spaceRepo:       spaceRepo,
++		pageService:     pageService,
++		databaseService: databaseService,
++		secret:          []byte(secret),
++		unlockLimiter:   NewLoginLimiter(),
++		now:             time.Now,
+ 	}
+ }
+ 
+@@ -221,7 +237,7 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
+ 		}
+ 	}
+ 
+-	content, err := s.sanitizePublicContent(publicPage, space, root, target.Content)
++	content, databases, err := s.sanitizePublicContent(publicPage, space, root, target.Content)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -247,6 +263,7 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
+ 		IconLarge:     target.IconLarge,
+ 		CoverOffset:   target.CoverOffset,
+ 		Breadcrumb:    breadcrumb,
++		Databases:     databases,
+ 	}
+ 	if target.ID != root.ID {
+ 		view.ID = target.ID
+@@ -374,14 +391,27 @@ func (s *PublicPageService) sanitizePublicContent(
+ 	space *model.Space,
+ 	root *model.Page,
+ 	content string,
+-) (string, error) {
++) (string, map[string]model.PublicDatabase, error) {
+ 	// Escape directives that may already exist in user-authored content before
+ 	// emitting the server-generated public directives below.
+-	for _, directive := range []string{"public-link", "public-unavailable"} {
++	for _, directive := range []string{"public-link", "public-unavailable", "public-database"} {
+ 		content = strings.ReplaceAll(content, "<"+directive, "&lt;"+directive)
+ 	}
+ 
+-	content = publicDatabasePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++	databases := map[string]model.PublicDatabase{}
++	content = publicDatabasePattern.ReplaceAllStringFunc(content, func(match string) string {
++		parts := publicDatabasePattern.FindStringSubmatch(match)
++		if len(parts) != 3 {
++			return "<public-unavailable data-kind=\"content\"></public-unavailable>"
++		}
++		database, ok := s.resolvePublicDatabase(space.Slug, parts[1], parts[2])
++		if !ok {
++			return "<public-unavailable data-kind=\"content\"></public-unavailable>"
++		}
++		key := fmt.Sprintf("database-%d", len(databases)+1)
++		databases[key] = database
++		return "<public-database data-key=\"" + key + "\"></public-database>"
++	})
+ 	content = publicSyncedSourcePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
+ 	content = publicSyncedMirrorPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
+ 	content = publicFileContentPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
+@@ -400,7 +430,7 @@ func (s *PublicPageService) sanitizePublicContent(
+ 		publicPage, space, root, content, publicLegacyPageRefPattern, "page", true,
+ 	)
+ 	content = s.rewriteContentPageLinks(publicPage, space, root, content)
+-	return s.rewriteContentAssetURLs(publicPage, space, root, content), nil
++	return s.rewriteContentAssetURLs(publicPage, space, root, content), databases, nil
+ }
+ 
+ func (s *PublicPageService) replacePublicReference(
+@@ -436,6 +466,839 @@ func (s *PublicPageService) replacePublicReference(
+ 	})
+ }
+ 
++func (s *PublicPageService) resolvePublicDatabase(
++	spaceSlug string,
++	blockAttrsText string,
++	viewsMarkdown string,
++) (model.PublicDatabase, bool) {
++	if s.databaseService == nil {
++		return model.PublicDatabase{}, false
++	}
++	blockAttrs := parsePublicTagAttributes(blockAttrsText)
++	fallbackSource := blockAttrs["src"]
++	if fallbackSource == "" {
++		fallbackSource = blockAttrs["source"]
++	}
++	detailCache := map[string]*model.DatabaseDetail{}
++	rowsCache := map[string]*model.DatabaseRowsResponse{}
++	publicViews := make([]model.PublicDatabaseView, 0)
++	var firstDetail *model.DatabaseDetail
++	for _, match := range publicViewPattern.FindAllStringSubmatch(viewsMarkdown, -1) {
++		if len(match) != 3 {
++			continue
++		}
++		attrs := parsePublicTagAttributes(match[1])
++		source := attrs["source"]
++		if source == "" {
++			source = attrs["src"]
++		}
++		if source == "" {
++			source = fallbackSource
++		}
++		if source == "" {
++			continue
++		}
++		detail := detailCache[source]
++		if detail == nil {
++			loadedDetail, err := s.databaseService.Get(spaceSlug, source)
++			if err != nil {
++				continue
++			}
++			detail = loadedDetail
++			detailCache[source] = detail
++			if firstDetail == nil {
++				firstDetail = detail
++			}
++		}
++		rows := rowsCache[source]
++		if rows == nil {
++			loadedRows, err := s.databaseService.ListRows(spaceSlug, source, 0, 0)
++			if err != nil {
++				continue
++			}
++			rows = loadedRows
++			rowsCache[source] = rows
++		}
++		publicView, ok := buildPublicDatabaseView(match[0], detail, rows)
++		if ok {
++			publicViews = append(publicViews, publicView)
++		}
++	}
++	if len(publicViews) == 0 {
++		return model.PublicDatabase{}, false
++	}
++	defaultViewID := blockAttrs["view"]
++	if defaultViewID == "" {
++		defaultViewID = publicViews[0].ID
++	} else {
++		matched := false
++		for _, view := range publicViews {
++			if view.ID == defaultViewID {
++				matched = true
++				break
++			}
++		}
++		if !matched {
++			defaultViewID = publicViews[0].ID
++		}
++	}
++
++	title := blockAttrs["title"]
++	if title == "" && firstDetail != nil {
++		title = firstDetail.Name
++	}
++	icon := blockAttrs["icon"]
++	if icon == "" && firstDetail != nil {
++		icon = firstDetail.Icon
++	}
++	return model.PublicDatabase{
++		Title:         title,
++		Icon:          icon,
++		DefaultViewID: defaultViewID,
++		Views:         publicViews,
++	}, true
++}
++
++func buildPublicDatabaseView(
++	viewMarkdown string,
++	detail *model.DatabaseDetail,
++	rows *model.DatabaseRowsResponse,
++) (model.PublicDatabaseView, bool) {
++	viewMatch := publicViewPattern.FindStringSubmatch(viewMarkdown)
++	if len(viewMatch) != 3 {
++		return model.PublicDatabaseView{}, false
++	}
++	view := parsePublicDatabaseView(viewMatch[1], viewMatch[2])
++
++	columns := make([]model.DatabaseColumn, 0, len(detail.Columns))
++	secretColumns := make(map[string]bool)
++	columnByID := make(map[string]model.DatabaseColumn, len(detail.Columns))
++	sanitizedColumnByID := make(map[string]model.DatabaseColumn, len(detail.Columns))
++	for _, column := range detail.Columns {
++		sanitized := column
++		sanitized.Default = nil
++		if column.Config != nil {
++			sanitized.Config = make(map[string]any)
++			for key, value := range column.Config {
++				if _, allowed := publicDatabaseConfigKeys[key]; allowed {
++					sanitized.Config[key] = value
++				}
++			}
++		}
++		if column.Type == "text" && boolConfigValue(column.Config, "secret") {
++			secretColumns[column.ID] = true
++		}
++		columns = append(columns, sanitized)
++		columnByID[column.ID] = column
++		sanitizedColumnByID[column.ID] = sanitized
++	}
++
++	visibleColumns := make([]model.DatabaseColumn, 0, len(view.visiblePropertyIDs))
++	visibleColumnSet := make(map[string]bool)
++	for _, columnID := range view.visiblePropertyIDs {
++		if column, ok := sanitizedColumnByID[columnID]; ok && !visibleColumnSet[columnID] {
++			visibleColumns = append(visibleColumns, column)
++			visibleColumnSet[columnID] = true
++		}
++	}
++	if len(visibleColumns) == 0 {
++		visibleColumns = append(visibleColumns, columns...)
++		for _, column := range visibleColumns {
++			visibleColumnSet[column.ID] = true
++		}
++	}
++	outputColumns := append([]model.DatabaseColumn(nil), visibleColumns...)
++	outputColumnSet := make(map[string]bool, len(outputColumns)+len(view.dependencyPropertyIDs))
++	for _, column := range outputColumns {
++		outputColumnSet[column.ID] = true
++	}
++	for _, columnID := range view.dependencyPropertyIDs {
++		if column, ok := sanitizedColumnByID[columnID]; ok && !outputColumnSet[columnID] {
++			outputColumns = append(outputColumns, column)
++			outputColumnSet[columnID] = true
++		}
++	}
++	hasSecretColumns := len(secretColumns) > 0
++
++	projected := make([]publicDatabaseProjectedRow, 0, len(rows.Rows))
++	for _, row := range rows.Rows {
++		props := make(map[string]any, len(columns)*2)
++		for _, column := range columns {
++			value := row.Values[column.ID]
++			props[column.ID] = value
++			if column.Name != "" {
++				props[column.Name] = value
++			}
++		}
++		for _, column := range columns {
++			if column.Type != "formula" {
++				continue
++			}
++			var value any
++			if hasSecretColumns {
++				value = "••••••"
++			} else {
++				expr := fmt.Sprint(column.Config["formula"])
++				evaluated, evalErr := formula.Eval(expr, props)
++				if evalErr != nil {
++					value = ""
++				} else {
++					value = evaluated
++				}
++			}
++			props[column.ID] = value
++			if column.Name != "" {
++				props[column.Name] = value
++			}
++		}
++		projected = append(projected, publicDatabaseProjectedRow{
++			row:   row,
++			props: props,
++		})
++	}
++	projected = filterPublicDatabaseRows(projected, view, columnByID)
++	sortPublicDatabaseRows(projected, view, columnByID)
++	if view.limit > 0 && len(projected) > view.limit {
++		projected = projected[:view.limit]
++	}
++
++	publicRows := make([]model.PublicDatabaseRow, 0, len(projected))
++	for index, item := range projected {
++		values := make(map[string]string, len(outputColumns))
++		for _, column := range outputColumns {
++			if secretColumns[column.ID] || (column.Type == "formula" && hasSecretColumns) {
++				values[column.ID] = "••••••"
++				continue
++			}
++			value := item.props[column.ID]
++			if value == nil {
++				values[column.ID] = ""
++			} else {
++				values[column.ID] = fmt.Sprint(value)
++			}
++		}
++		publicRows = append(publicRows, model.PublicDatabaseRow{
++			ID:     fmt.Sprintf("row-%d", index+1),
++			Values: values,
++		})
++	}
++	publicColumns := make([]model.DatabaseColumn, 0, len(outputColumns))
++	for _, column := range outputColumns {
++		sanitized := column
++		if column.Config != nil {
++			sanitized.Config = make(map[string]any, len(column.Config))
++			for key, value := range column.Config {
++				sanitized.Config[key] = value
++			}
++		}
++		if sanitized.Type == "formula" {
++			sanitized.Config["formula"] = fmt.Sprintf(`prop(%q)`, column.ID)
++		}
++		publicColumns = append(publicColumns, sanitized)
++	}
++
++	viewAttrs := parsePublicTagAttributes(viewMatch[1])
++	return model.PublicDatabaseView{
++		ID:           viewAttrs["id"],
++		Type:         viewAttrs["type"],
++		Name:         viewAttrs["name"],
++		Icon:         viewAttrs["icon"],
++		ViewMarkdown: sanitizePublicDatabaseView(viewMarkdown, view.visibleRules),
++		Columns:      publicColumns,
++		Rows:         publicRows,
++	}, true
++}
++
++var publicDatabaseConfigKeys = map[string]struct{}{
++	"align":             {},
++	"checkbox_style":    {},
++	"display_as":        {},
++	"display_style":     {},
++	"format":            {},
++	"formula":           {},
++	"groups":            {},
++	"max_length":        {},
++	"multiple":          {},
++	"number_color":      {},
++	"number_divide_by":  {},
++	"number_show_value": {},
++	"options":           {},
++	"precision":         {},
++	"required":          {},
++	"secret":            {},
++	"unit":              {},
++}
++
++func parsePublicTagAttributes(text string) map[string]string {
++	attrs := make(map[string]string)
++	for _, match := range publicTagAttrPattern.FindAllStringSubmatch(text, -1) {
++		if len(match) != 3 {
++			continue
++		}
++		attrs[match[1]] = html.UnescapeString(match[2])
++	}
++	return attrs
++}
++
++func boolConfigValue(config map[string]any, key string) bool {
++	if config == nil {
++		return false
++	}
++	value, ok := config[key].(bool)
++	return ok && value
++}
++
++type publicDatabaseColumnRule struct {
++	property string
++	rawRule  string
++	hidden   bool
++}
++
++type publicDatabaseFilterRule struct {
++	property string
++	op       string
++	value    any
++}
++
++type publicDatabaseSortRule struct {
++	property string
++	desc     bool
++}
++
++type publicDatabaseViewConfig struct {
++	viewType              string
++	visibleRules          []string
++	visiblePropertyIDs    []string
++	dependencyPropertyIDs []string
++	filters               []publicDatabaseFilterRule
++	advancedFilter        map[string]any
++	sorts                 []publicDatabaseSortRule
++	limit                 int
++}
++
++type publicDatabaseProjectedRow struct {
++	row   model.DatabaseRow
++	props map[string]any
++}
++
++func parsePublicDatabaseView(attrsText, body string) publicDatabaseViewConfig {
++	attrs := parsePublicTagAttributes(attrsText)
++	view := publicDatabaseViewConfig{viewType: attrs["type"]}
++	columnBlock := publicViewColumnPattern.FindString(body)
++	for _, match := range publicViewRulePattern.FindAllString(columnBlock, -1) {
++		attrs := parsePublicTagAttributes(match)
++		property := attrs["property"]
++		if property == "" {
++			continue
++		}
++		hidden := strings.EqualFold(attrs["hidden"], "true")
++		if !hidden {
++			view.visibleRules = append(view.visibleRules, match)
++			view.visiblePropertyIDs = append(view.visiblePropertyIDs, property)
++		}
++	}
++
++	if filterBlock := publicViewFilterPattern.FindString(body); filterBlock != "" {
++		for _, match := range publicViewRulePattern.FindAllString(filterBlock, -1) {
++			attrs := parsePublicTagAttributes(match)
++			if attrs["property"] == "" {
++				continue
++			}
++			view.filters = append(view.filters, publicDatabaseFilterRule{
++				property: attrs["property"],
++				op:       attrs["op"],
++				value:    decodePublicFilterValue(attrs["value"]),
++			})
++		}
++	}
++	if advanced := publicViewAdvancedPattern.FindString(body); advanced != "" {
++		attrs := parsePublicTagAttributes(advanced)
++		if raw := attrs["value"]; raw != "" {
++			var decoded map[string]any
++			if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
++				view.advancedFilter = decoded
++			}
++		}
++	}
++	if sortBlock := publicViewSortPattern.FindString(body); sortBlock != "" {
++		for _, match := range publicViewRulePattern.FindAllString(sortBlock, -1) {
++			attrs := parsePublicTagAttributes(match)
++			if attrs["property"] == "" {
++				continue
++			}
++			view.sorts = append(view.sorts, publicDatabaseSortRule{
++				property: attrs["property"],
++				desc:     attrs["dir"] == "desc",
++			})
++		}
++	}
++	if limitMatch := publicViewLimitPattern.FindStringSubmatch(body); len(limitMatch) == 2 {
++		view.limit, _ = strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(limitMatch[0], "<limit>"), "</limit>"))
++	}
++	propertyForTag := func(tag string) string {
++		match := regexp.MustCompile(`(?s)<` + regexp.QuoteMeta(tag) + `\b[^>]*?/?>`).FindString(body)
++		return parsePublicTagAttributes(match)["property"]
++	}
++	if property := propertyForTag("group-by"); property != "" {
++		view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
++	}
++	switch view.viewType {
++	case "gallery":
++		if property := propertyForTag("cover"); property != "" {
++			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
++		}
++	case "calendar":
++		if property := propertyForTag("date"); property != "" {
++			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
++		}
++	case "timeline":
++		if property := propertyForTag("start-date"); property != "" {
++			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
++		}
++		if property := propertyForTag("end-date"); property != "" {
++			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
++		}
++	}
++	return view
++}
++
++func sanitizePublicDatabaseView(markdown string, visibleRules []string) string {
++	columnBlock := "<column>\n" + strings.Join(visibleRules, "\n") + "\n</column>"
++	if len(visibleRules) == 0 {
++		columnBlock = ""
++	}
++	markdown = publicViewColumnPattern.ReplaceAllString(markdown, columnBlock)
++	markdown = publicViewFilterPattern.ReplaceAllString(markdown, "")
++	markdown = publicViewAdvancedPattern.ReplaceAllString(markdown, "")
++	markdown = publicViewSortPattern.ReplaceAllString(markdown, "")
++	markdown = publicViewLimitPattern.ReplaceAllString(markdown, "")
++	return publicViewSourcePattern.ReplaceAllString(markdown, `$1$2`)
++}
++
++func decodePublicFilterValue(raw string) any {
++	if raw == "" {
++		return ""
++	}
++	if raw == "true" {
++		return true
++	}
++	if raw == "false" {
++		return false
++	}
++	if strings.HasPrefix(raw, "[") {
++		var values []any
++		if err := json.Unmarshal([]byte(raw), &values); err == nil {
++			return values
++		}
++	}
++	return raw
++}
++
++func filterPublicDatabaseRows(
++	rows []publicDatabaseProjectedRow,
++	view publicDatabaseViewConfig,
++	columns map[string]model.DatabaseColumn,
++) []publicDatabaseProjectedRow {
++	if len(view.filters) == 0 && view.advancedFilter == nil {
++		return rows
++	}
++	result := make([]publicDatabaseProjectedRow, 0, len(rows))
++	for _, row := range rows {
++		matchesFlat := true
++		for _, filter := range view.filters {
++			if !matchesPublicDatabaseFilter(row, filter, columns[filter.property]) {
++				matchesFlat = false
++				break
++			}
++		}
++		if !matchesFlat {
++			continue
++		}
++		if view.advancedFilter != nil && !matchesPublicAdvancedFilter(row, view.advancedFilter, columns) {
++			continue
++		}
++		result = append(result, row)
++	}
++	return result
++}
++
++func matchesPublicAdvancedFilter(
++	row publicDatabaseProjectedRow,
++	group map[string]any,
++	columns map[string]model.DatabaseColumn,
++) bool {
++	children, _ := group["children"].([]any)
++	if len(children) == 0 {
++		return true
++	}
++	op := fmt.Sprint(group["op"])
++	for _, child := range children {
++		node, _ := child.(map[string]any)
++		matches := false
++		if fmt.Sprint(node["type"]) == "group" {
++			matches = matchesPublicAdvancedFilter(row, node, columns)
++		} else if rule, ok := node["rule"].(map[string]any); ok {
++			matches = matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
++				property: fmt.Sprint(rule["property"]),
++				op:       fmt.Sprint(rule["op"]),
++				value:    rule["value"],
++			}, columns[fmt.Sprint(rule["property"])])
++		}
++		if op == "or" && matches {
++			return true
++		}
++		if op != "or" && !matches {
++			return false
++		}
++	}
++	return op != "or"
++}
++
++func matchesPublicDatabaseFilter(
++	item publicDatabaseProjectedRow,
++	filter publicDatabaseFilterRule,
++	column model.DatabaseColumn,
++) bool {
++	raw := strings.TrimSpace(fmt.Sprint(item.props[filter.property]))
++	if raw == "<nil>" {
++		raw = ""
++	}
++	empty := raw == ""
++	if column.Type == "multi_select" || column.Type == "linked" {
++		empty = len(publicMultiValues(raw)) == 0
++	}
++	if filter.op == "is_empty" {
++		return empty
++	}
++	if filter.op == "is_not_empty" {
++		return !empty
++	}
++	if column.Type == "checkbox" {
++		matched := raw == "true"
++		if strings.EqualFold(fmt.Sprint(filter.value), "false") {
++			matched = !matched
++		}
++		if filter.op == "not_equals" {
++			return !matched
++		}
++		return matched
++	}
++	if column.Type == "select" || column.Type == "status" || column.Type == "multi_select" || column.Type == "person" {
++		selected := publicFilterValues(filter.value)
++		if len(selected) == 0 {
++			return true
++		}
++		values := publicMultiValues(raw)
++		matched := false
++		for _, candidate := range selected {
++			for _, value := range values {
++				if value == candidate {
++					matched = true
++				}
++			}
++		}
++		if filter.op == "not_equals" || filter.op == "not_contains" {
++			return !matched
++		}
++		return matched
++	}
++	if column.Type == "date" || column.Type == "created_time" || column.Type == "last_edited_time" {
++		return matchesPublicDateFilter(raw, filter.op, filter.value)
++	}
++
++	text := strings.ToLower(raw)
++	needle := strings.ToLower(strings.TrimSpace(fmt.Sprint(filter.value)))
++	if needle == "" || needle == "<nil>" {
++		return true
++	}
++	switch filter.op {
++	case "equals":
++		return text == needle
++	case "not_equals":
++		return text != needle
++	case "not_contains":
++		return !strings.Contains(text, needle)
++	case "starts_with":
++		return strings.HasPrefix(text, needle)
++	case "ends_with":
++		return strings.HasSuffix(text, needle)
++	default:
++		return strings.Contains(text, needle)
++	}
++}
++
++func publicFilterValues(value any) []string {
++	switch typed := value.(type) {
++	case []any:
++		out := make([]string, 0, len(typed))
++		for _, item := range typed {
++			out = append(out, fmt.Sprint(item))
++		}
++		return out
++	case []string:
++		return typed
++	case string:
++		if typed == "" {
++			return nil
++		}
++		if strings.HasPrefix(typed, "[") {
++			var decoded []any
++			if err := json.Unmarshal([]byte(typed), &decoded); err == nil {
++				return publicFilterValues(decoded)
++			}
++		}
++		return strings.Split(typed, ",")
++	default:
++		if value == nil {
++			return nil
++		}
++		return []string{fmt.Sprint(value)}
++	}
++}
++
++func publicMultiValues(raw string) []string {
++	raw = strings.TrimSpace(raw)
++	if raw == "" {
++		return nil
++	}
++	if strings.HasPrefix(raw, "[") {
++		var values []any
++		if err := json.Unmarshal([]byte(raw), &values); err == nil {
++			return publicFilterValues(values)
++		}
++	}
++	if strings.Contains(raw, ",") {
++		return strings.Split(raw, ",")
++	}
++	return []string{raw}
++}
++
++func matchesPublicDateFilter(raw, op string, value any) bool {
++	date, ok := parsePublicFilterDate(raw)
++	if !ok {
++		return false
++	}
++	if op == "relative_to_today" {
++		start, end := publicRelativeDateRange(fmt.Sprint(value))
++		return !date.Before(start) && !date.After(end)
++	}
++	values := publicFilterValues(value)
++	if op == "between" {
++		if len(values) < 2 {
++			return true
++		}
++		start, startOK := parsePublicFilterDate(values[0])
++		end, endOK := parsePublicFilterDate(values[1])
++		if !startOK || !endOK {
++			return true
++		}
++		if end.Before(start) {
++			start, end = end, start
++		}
++		return !date.Before(start) && !date.After(end)
++	}
++	targetRaw := ""
++	if len(values) > 0 {
++		targetRaw = values[0]
++	}
++	target, ok := parsePublicFilterDate(targetRaw)
++	if !ok {
++		return true
++	}
++	switch op {
++	case "before":
++		return date.Before(target)
++	case "after":
++		return date.After(target)
++	case "on_or_before":
++		return !date.After(target)
++	case "on_or_after":
++		return !date.Before(target)
++	case "not_equals":
++		return !date.Equal(target)
++	default:
++		return date.Equal(target)
++	}
++}
++
++func parsePublicFilterDate(raw string) (time.Time, bool) {
++	raw = strings.TrimSpace(raw)
++	if raw == "" {
++		return time.Time{}, false
++	}
++	now := time.Now()
++	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
++	switch raw {
++	case "date_shortcut:today":
++		return today, true
++	case "date_shortcut:tomorrow":
++		return today.AddDate(0, 0, 1), true
++	case "date_shortcut:yesterday":
++		return today.AddDate(0, 0, -1), true
++	case "date_shortcut:last_week":
++		return today.AddDate(0, 0, -7), true
++	case "date_shortcut:next_week":
++		return today.AddDate(0, 0, 7), true
++	case "date_shortcut:last_month":
++		return addPublicCalendarMonths(today, -1), true
++	case "date_shortcut:next_month":
++		return addPublicCalendarMonths(today, 1), true
++	}
++	if seconds, err := strconv.ParseFloat(raw, 64); err == nil {
++		whole := int64(seconds)
++		parsed := time.Unix(whole, int64((seconds-float64(whole))*1e9))
++		return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, parsed.Location()), true
++	}
++	for _, layout := range []string{"2006-01-02", time.RFC3339Nano, "2006-01-02 15:04:05", time.RFC1123} {
++		if parsed, err := time.ParseInLocation(layout, raw, now.Location()); err == nil {
++			return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, now.Location()), true
++		}
++	}
++	return time.Time{}, false
++}
++
++func publicRelativeDateRange(value string) (time.Time, time.Time) {
++	parts := strings.Split(value, "_")
++	rawPrefix := ""
++	if len(parts) > 0 {
++		rawPrefix = parts[0]
++	}
++	count := 1
++	unit := "week"
++	if len(parts) > 1 {
++		if parsed, err := strconv.Atoi(parts[1]); err == nil {
++			count = max(1, parsed)
++			if len(parts) > 2 {
++				unit = parts[2]
++			}
++		} else {
++			unit = parts[1]
++		}
++	}
++	prefix := "this"
++	if rawPrefix == "last" || rawPrefix == "next" || rawPrefix == "past" || rawPrefix == "future" {
++		prefix = rawPrefix
++	}
++	switch unit {
++	case "day", "month", "year":
++	default:
++		unit = "week"
++	}
++
++	now := time.Now()
++	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
++	end := start
++	if prefix == "past" || prefix == "future" {
++		days := count
++		switch unit {
++		case "month":
++			days = 31 * count
++		case "year":
++			days = 366 * count
++		case "week":
++			days = 7 * count
++		}
++		if prefix == "past" {
++			return start.AddDate(0, 0, -days), start
++		}
++		return start, start.AddDate(0, 0, days)
++	}
++
++	switch unit {
++	case "week":
++		weekday := (int(start.Weekday()) + 6) % 7
++		start = start.AddDate(0, 0, -weekday)
++		end = start.AddDate(0, 0, 6)
++	case "month":
++		start = time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, start.Location())
++		end = start.AddDate(0, 1, -1)
++	case "year":
++		start = time.Date(start.Year(), time.January, 1, 0, 0, 0, 0, start.Location())
++		end = time.Date(start.Year(), time.December, 31, 0, 0, 0, 0, start.Location())
++	}
++	shift := 0
++	if prefix == "last" {
++		shift = -1
++	} else if prefix == "next" {
++		shift = 1
++	}
++	if shift != 0 {
++		switch unit {
++		case "day":
++			start = start.AddDate(0, 0, shift)
++			end = start
++		case "week":
++			start = start.AddDate(0, 0, 7*shift)
++			end = end.AddDate(0, 0, 7*shift)
++		case "month":
++			start = start.AddDate(0, shift, 0)
++			end = start.AddDate(0, 1, -1)
++		case "year":
++			start = start.AddDate(shift, 0, 0)
++			end = start.AddDate(1, 0, -1)
++		}
++	}
++	return start, end
++}
++
++func addPublicCalendarMonths(date time.Time, months int) time.Time {
++	target := time.Date(date.Year(), date.Month()+time.Month(months), 1, 0, 0, 0, 0, date.Location())
++	lastDay := time.Date(target.Year(), target.Month()+1, 0, 0, 0, 0, 0, date.Location()).Day()
++	day := date.Day()
++	if day > lastDay {
++		day = lastDay
++	}
++	return time.Date(target.Year(), target.Month(), day, 0, 0, 0, 0, date.Location())
++}
++
++func sortPublicDatabaseRows(
++	rows []publicDatabaseProjectedRow,
++	view publicDatabaseViewConfig,
++	columns map[string]model.DatabaseColumn,
++) {
++	if len(view.sorts) == 0 {
++		return
++	}
++	sort.SliceStable(rows, func(i, j int) bool {
++		for _, rule := range view.sorts {
++			column := columns[rule.property]
++			left := rows[i].props[rule.property]
++			right := rows[j].props[rule.property]
++			comparison := comparePublicDatabaseValues(left, right, column.Type)
++			if comparison == 0 {
++				continue
++			}
++			if rule.desc {
++				return comparison > 0
++			}
++			return comparison < 0
++		}
++		return false
++	})
++}
++
++func comparePublicDatabaseValues(left, right any, columnType string) int {
++	leftText := fmt.Sprint(left)
++	rightText := fmt.Sprint(right)
++	if columnType == "number" {
++		leftNumber, leftErr := strconv.ParseFloat(leftText, 64)
++		rightNumber, rightErr := strconv.ParseFloat(rightText, 64)
++		if leftErr == nil && rightErr == nil {
++			switch {
++			case leftNumber < rightNumber:
++				return -1
++			case leftNumber > rightNumber:
++				return 1
++			default:
++				return 0
++			}
++		}
++	}
++	leftText = strings.ToLower(leftText)
++	rightText = strings.ToLower(rightText)
++	return strings.Compare(leftText, rightText)
++}
++
+ func (s *PublicPageService) rewritePublicAssetURL(
+ 	publicPage *model.PublicPage,
+ 	space *model.Space,
+diff --git a/backend/internal/service/public_page_service_test.go b/backend/internal/service/public_page_service_test.go
+index edbcec4..4a86eb0 100644
+--- a/backend/internal/service/public_page_service_test.go
++++ b/backend/internal/service/public_page_service_test.go
+@@ -2,10 +2,12 @@ package service
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/model"
+ 	"github.com/alwaysking/akmdlibrary/internal/repository"
+@@ -36,7 +38,8 @@ func newPublicPageServiceTest(t *testing.T) (*PublicPageService, *PageService, s
+ 	}
+ 	publicRepo := repository.NewPublicPageRepository(db.DB)
+ 	pageService := NewPageService(docsDir)
+-	publicService := NewPublicPageService(publicRepo, spaceRepo, pageService, "test-secret")
++	databaseService := NewDatabaseService(docsDir)
++	publicService := NewPublicPageService(publicRepo, spaceRepo, pageService, databaseService, "test-secret")
+ 	return publicService, pageService, docsDir
+ }
+ 
+@@ -188,6 +191,156 @@ func TestPublicPagePasswordSessionsAndRepublish(t *testing.T) {
+ 	}
+ }
+ 
++func TestPublicPageIncludesSanitizedDatabaseView(t *testing.T) {
++	publicService, pageService, docsDir := newPublicPageServiceTest(t)
++	databaseService := NewDatabaseService(docsDir)
++	root := createPublicPageTest(t, pageService, "数据库公开页", "")
++
++	database, err := databaseService.Create("docs", model.CreateDatabaseRequest{
++		Name: "任务数据库",
++		Icon: "📋",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(database.Columns) == 0 {
++		t.Fatal("created database has no columns")
++	}
++	secretColumn, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
++		Name:   "密钥",
++		Type:   "text",
++		Config: map[string]any{"secret": true},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	titleColumnID := database.Columns[0].ID
++	secretColumnID := ""
++	for _, column := range secretColumn.Columns {
++		if column.Name == "密钥" {
++			secretColumnID = column.ID
++			break
++		}
++	}
++	if secretColumnID == "" {
++		t.Fatal("secret column was not created")
++	}
++	hiddenDetail, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
++		Name: "隐藏列",
++		Type: "text",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	hiddenColumnID := hiddenDetail.Columns[len(hiddenDetail.Columns)-1].ID
++	formulaDetail, err := databaseService.AddColumn("docs", database.ID, model.CreateDatabaseColumnRequest{
++		Name:   "标题副本",
++		Type:   "formula",
++		Config: map[string]any{"formula": `concat("任务:", prop("` + titleColumnID + `"))`},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	formulaColumnID := formulaDetail.Columns[len(formulaDetail.Columns)-1].ID
++	createdRow, err := databaseService.CreateRow("docs", database.ID, "tester", map[string]string{
++		titleColumnID:  "公开任务",
++		secretColumnID: "private-value",
++		hiddenColumnID: "hidden-value",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := databaseService.CreateRow("docs", database.ID, "tester", map[string]string{
++		titleColumnID:  "被筛选任务",
++		secretColumnID: "another-private",
++		hiddenColumnID: "another-hidden",
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	content := strings.Join([]string{
++		"# 数据库页面",
++		`<database src="` + database.ID + `" view="public-view" title="公开任务视图" icon="📋">`,
++		`<view id="public-view" type="table" name="公开视图" source="` + database.ID + `" show-source-title="true">`,
++		"<column>",
++		`<rule property="` + titleColumnID + `" width="180"/>`,
++		`<rule property="` + secretColumnID + `" width="140"/>`,
++		`<rule property="` + hiddenColumnID + `" hidden="true"/>`,
++		`<rule property="` + formulaColumnID + `" width="180"/>`,
++		"</column>",
++		`<source-filter op="and"><rule id="public-filter" property="` + titleColumnID + `" op="equals" value="公开任务"/></source-filter>`,
++		`<sort><rule id="public-sort" property="` + titleColumnID + `" dir="asc"/></sort>`,
++		"<limit>50</limit>",
++		"</view>",
++		`<view id="second-view" type="list" name="标题列表" source="` + database.ID + `">`,
++		"<column>",
++		`<rule property="` + titleColumnID + `" width="180"/>`,
++		"</column>",
++		"</view>",
++		"</database>",
++	}, "\n")
++	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
++		t.Fatal(err)
++	}
++	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	view, err := publicService.GetContent(settings.AccessKey, "", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(view.Content, `<public-database data-key="database-1"></public-database>`) {
++		t.Fatalf("database block was not converted: %q", view.Content)
++	}
++	if strings.Contains(view.Content, database.ID) || strings.Contains(view.Content, createdRow.UUID) {
++		t.Fatalf("public content leaked database or row id: %q", view.Content)
++	}
++	publicDatabase, ok := view.Databases["database-1"]
++	if !ok {
++		t.Fatalf("public database payload missing: %#v", view.Databases)
++	}
++	if publicDatabase.Title != "公开任务视图" || publicDatabase.DefaultViewID != "public-view" {
++		t.Fatalf("unexpected public database: %#v", publicDatabase)
++	}
++	if len(publicDatabase.Views) != 2 {
++		t.Fatalf("public database view count = %d, want 2", len(publicDatabase.Views))
++	}
++	publicView := publicDatabase.Views[0]
++	if publicView.ViewMarkdown == "" {
++		t.Fatal("public database view markdown is empty")
++	}
++	if strings.Contains(publicView.ViewMarkdown, database.ID) {
++		t.Fatalf("view config leaked database id: %q", publicView.ViewMarkdown)
++	}
++	if strings.Contains(publicView.ViewMarkdown, "<source-filter") ||
++		strings.Contains(publicView.ViewMarkdown, "<sort>") ||
++		strings.Contains(publicView.ViewMarkdown, hiddenColumnID) {
++		t.Fatalf("view config retained server-applied or hidden rules: %q", publicView.ViewMarkdown)
++	}
++	if len(publicView.Rows) != 1 {
++		t.Fatalf("public database row count = %d, want 1", len(publicView.Rows))
++	}
++	if publicView.Rows[0].ID == createdRow.UUID {
++		t.Fatal("public database exposed the internal row id")
++	}
++	if publicView.Rows[0].Values[titleColumnID] != "公开任务" {
++		t.Fatalf("public database lost visible value: %#v", publicView.Rows[0].Values)
++	}
++	if publicView.Rows[0].Values[secretColumnID] != "••••••" {
++		t.Fatalf("public database exposed secret value: %#v", publicView.Rows[0].Values)
++	}
++	if publicView.Rows[0].Values[formulaColumnID] != "••••••" {
++		t.Fatalf("public database exposed a formula while secret columns exist: %#v", publicView.Rows[0].Values)
++	}
++	if _, leaked := publicView.Rows[0].Values[hiddenColumnID]; leaked {
++		t.Fatalf("public database included hidden column value: %#v", publicView.Rows[0].Values)
++	}
++	if strings.Contains(view.Content+publicView.ViewMarkdown, "private-value") {
++		t.Fatal("public database response contains a secret value")
++	}
++}
++
+ func TestPublicPageEscapesUserAuthoredDirectives(t *testing.T) {
+ 	publicService, pageService, docsDir := newPublicPageServiceTest(t)
+ 	root := createPublicPageTest(t, pageService, "根页面", "")
+@@ -237,3 +390,63 @@ func TestPublicPageEscapesUserAuthoredDirectives(t *testing.T) {
+ 		t.Fatal("public page asset symlink escape was accepted")
+ 	}
+ }
++
++func TestPublicDatabaseFilterEdgeCases(t *testing.T) {
++	multiColumn := model.DatabaseColumn{ID: "tags", Type: "multi_select"}
++	row := publicDatabaseProjectedRow{
++		row:   model.DatabaseRow{Values: map[string]string{"tags": "[]"}},
++		props: map[string]any{"tags": "[]"},
++	}
++	if !matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
++		property: "tags",
++		op:       "is_empty",
++	}, multiColumn) {
++		t.Fatal("empty JSON multi-select value was not treated as empty")
++	}
++	if matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
++		property: "tags",
++		op:       "is_not_empty",
++	}, multiColumn) {
++		t.Fatal("empty JSON multi-select value was treated as non-empty")
++	}
++
++	now := time.Now()
++	today := fmt.Sprintf("%04d-%02d-%02d", now.Year(), now.Month(), now.Day())
++	dateColumn := model.DatabaseColumn{ID: "date", Type: "date"}
++	dateRow := publicDatabaseProjectedRow{
++		row:   model.DatabaseRow{Values: map[string]string{"date": today}},
++		props: map[string]any{"date": today},
++	}
++	if !matchesPublicDatabaseFilter(dateRow, publicDatabaseFilterRule{
++		property: "date",
++		op:       "relative_to_today",
++		value:    "this_month",
++	}, dateColumn) {
++		t.Fatal("this_month did not include today")
++	}
++	if matchesPublicDatabaseFilter(dateRow, publicDatabaseFilterRule{
++		property: "date",
++		op:       "relative_to_today",
++		value:    "last_month",
++	}, dateColumn) {
++		t.Fatal("last_month unexpectedly included today")
++	}
++	timestampRow := publicDatabaseProjectedRow{
++		row:   model.DatabaseRow{Values: map[string]string{"date": fmt.Sprint(now.Unix())}},
++		props: map[string]any{"date": fmt.Sprint(now.Unix())},
++	}
++	if !matchesPublicDatabaseFilter(timestampRow, publicDatabaseFilterRule{
++		property: "date",
++		op:       "equals",
++		value:    today,
++	}, dateColumn) {
++		t.Fatal("epoch timestamp was not normalized to the local calendar day")
++	}
++	if !matchesPublicDatabaseFilter(timestampRow, publicDatabaseFilterRule{
++		property: "date",
++		op:       "relative_to_today",
++		value:    "this_week",
++	}, dateColumn) {
++		t.Fatal("epoch timestamp was not included in this_week")
++	}
++}
+diff --git a/frontend/src/api/publicPages.ts b/frontend/src/api/publicPages.ts
+index 74582d1..51fa7ae 100644
+--- a/frontend/src/api/publicPages.ts
++++ b/frontend/src/api/publicPages.ts
+@@ -35,6 +35,27 @@ export interface PublicPageView {
+     id: string;
+     title: string;
+   }>;
++  databases?: Record<string, PublicDatabaseData>;
++}
++
++export interface PublicDatabaseData {
++  title: string;
++  icon?: string;
++  default_view_id: string;
++  views: PublicDatabaseViewData[];
++}
++
++export interface PublicDatabaseViewData {
++  id: string;
++  type: string;
++  name: string;
++  icon?: string;
++  view_markdown: string;
++  columns: import('./databases').DatabaseColumn[];
++  rows: Array<{
++    id: string;
++    values: Record<string, string>;
++  }>;
+ }
+ 
+ export class PublicPageApiError extends Error {
+diff --git a/frontend/src/components/Editor/database/DatabaseRenderer.tsx b/frontend/src/components/Editor/database/DatabaseRenderer.tsx
+index 24ce140..737f17a 100644
+--- a/frontend/src/components/Editor/database/DatabaseRenderer.tsx
++++ b/frontend/src/components/Editor/database/DatabaseRenderer.tsx
+@@ -52,9 +52,14 @@ interface Props {
+   spaceSlug: string;
+   dbId: string;
+   blockId?: string;
++  publicData?: {
++    schema: DatabaseDetail;
++    rows: DatabaseRow[];
++  };
+   view?: DatabaseViewConfig;
+   readonly?: boolean;
+   columnControls?: boolean;
++  temporaryColumnResize?: boolean;
+   createRequest?: number;
+   missingState?: ReactNode;
+   onAvailabilityChange?: (available: boolean) => void;
+@@ -102,10 +107,10 @@ export function requestDatabaseImmediateSync() {
+   }, 0);
+ }
+ 
+-export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, readonly, columnControls = true, createRequest = 0, missingState, onAvailabilityChange, onSchemaChange, onOpenRow, onViewChange, onOpenViewSettings, onSelectionChange, onAddFilterColumn, onAddSortColumn, onGroupOptionsChange }: Props) {
+-  const [schema, setSchema] = useState<DatabaseDetail | null>(null);
+-  const [rows, setRows] = useState<DatabaseRow[]>([]);
+-  const [loading, setLoading] = useState(true);
++export default function DatabaseRenderer({ spaceSlug, dbId, blockId, publicData, view, readonly, columnControls = true, temporaryColumnResize = false, createRequest = 0, missingState, onAvailabilityChange, onSchemaChange, onOpenRow, onViewChange, onOpenViewSettings, onSelectionChange, onAddFilterColumn, onAddSortColumn, onGroupOptionsChange }: Props) {
++  const [schema, setSchema] = useState<DatabaseDetail | null>(() => publicData?.schema || null);
++  const [rows, setRows] = useState<DatabaseRow[]>(() => publicData?.rows || []);
++  const [loading, setLoading] = useState(!publicData);
+   const [addColumnOpen, setAddColumnOpen] = useState(false);
+   const [columnMenuIndex, setColumnMenuIndex] = useState<number | null>(null);
+   const [columnMenuSubmenu, setColumnMenuSubmenu] = useState<'type' | 'property' | null>(null);
+@@ -180,6 +185,12 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+   }, []);
+   useEffect(() => {
+     let alive = true;
++    if (publicData) {
++      setUsers([]);
++      return () => {
++        alive = false;
++      };
++    }
+     usersApi.list().then((next: User[]) => {
+       if (alive) setUsers(next || []);
+     }).catch(() => {
+@@ -188,7 +199,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+     return () => {
+       alive = false;
+     };
+-  }, []);
++  }, [publicData]);
+   const applySchema = (nextSchema: DatabaseDetail | null) => {
+     setSchema(nextSchema);
+     onSchemaChange?.(nextSchema?.columns || []);
+@@ -214,9 +225,16 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+   };
+ 
+   useEffect(() => {
++    if (publicData) {
++      applySchema(publicData.schema);
++      setRows(publicData.rows);
++      setLoading(false);
++      onAvailabilityChange?.(true);
++      return;
++    }
+     if (spaceSlug && dbId) refresh();
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [spaceSlug, dbId]);
++  }, [publicData, spaceSlug, dbId]);
+ 
+   const visibleColumns = useMemo(() => {
+     if (!schema) return [];
+@@ -1344,7 +1362,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+   };
+ 
+   const resizeColumn = (event: ReactPointerEvent, column: typeof visibleColumns[number], index: number) => {
+-    if (readonly || !columnControls) return;
++    if (!temporaryColumnResize && (readonly || !columnControls)) return;
+     event.preventDefault();
+     event.stopPropagation();
+     suppressNextHeaderClickRef.current = true;
+@@ -1361,11 +1379,15 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+       const state = resizeColumnRef.current;
+       if (state) {
+         const width = Math.max(80, Math.round(state.startWidth + upEvent.clientX - state.startX));
+-        const next = visibleColumns.map((item) => item.id === state.id ? { ...item, rule: { ...item.rule, width } } : item);
+-        commitVisibleColumnRules(next);
++        if (temporaryColumnResize) {
++          setColumnWidthDrafts((prev) => ({ ...prev, [state.id]: width }));
++        } else {
++          const next = visibleColumns.map((item) => item.id === state.id ? { ...item, rule: { ...item.rule, width } } : item);
++          commitVisibleColumnRules(next);
++        }
+       }
+       resizeColumnRef.current = null;
+-      setColumnWidthDrafts((prev) => {
++      if (!temporaryColumnResize) setColumnWidthDrafts((prev) => {
+         const next = { ...prev };
+         if (state) delete next[state.id];
+         return next;
+@@ -1704,7 +1726,10 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+               activeView.wrapContent ? 'is-wrap-content' : '',
+               allTableGroupsCollapsed ? 'is-groups-collapsed' : '',
+             ].filter(Boolean).join(' ')}
+-            style={{ minWidth: allTableGroupsCollapsed ? 0 : tableMinWidth }}
++            style={{
++              minWidth: allTableGroupsCollapsed ? 0 : tableMinWidth,
++              width: temporaryColumnResize && !allTableGroupsCollapsed ? tableMinWidth : undefined,
++            }}
+           >
+             <colgroup>
+               {visibleColumns.map((c, index) => <col key={c.id} style={{ width: columnWidth(c, index) }} />)}
+@@ -1730,7 +1755,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+                       <span className="akdb-col-type"><ColumnIconGlyph icon={columnIconID(c.column)} /></span>
+                       <span>{c.name}</span>
+                     </span>
+-                    {showColumnControls && (
++                    {(showColumnControls || temporaryColumnResize) && (
+                       <span
+                         className="akdb-col-resizer"
+                         role="separator"
+@@ -1814,7 +1839,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
+                               <span className="akdb-col-type"><ColumnIconGlyph icon={columnIconID(c.column)} /></span>
+                               <span>{c.name}</span>
+                             </span>
+-                            {showColumnControls && (
++                            {(showColumnControls || temporaryColumnResize) && (
+                               <span
+                                 className="akdb-col-resizer"
+                                 role="separator"
+diff --git a/frontend/src/components/PublicPage/PublicContentRenderer.tsx b/frontend/src/components/PublicPage/PublicContentRenderer.tsx
+index 814a1cd..2e38c7e 100644
+--- a/frontend/src/components/PublicPage/PublicContentRenderer.tsx
++++ b/frontend/src/components/PublicPage/PublicContentRenderer.tsx
+@@ -11,17 +11,27 @@ import { markdownToBlocks } from '../../utils/markdown';
+ import { MarkBlockSpec } from '../Editor/MarkBlock';
+ import { ColumnBlockSpec, ColumnListBlockSpec } from '../Editor/ColumnListBlock';
+ import { InlineCheckboxSpec } from '../Editor/InlineCheckbox';
++import type { PublicDatabaseData } from '../../api/publicPages';
+ import {
+   PublicLinkBlockSpec,
+   PublicUnavailableBlockSpec,
+ } from './PublicBlockSpecs';
++import {
++  PublicDatabaseBlockSpec,
++  PublicDatabaseContext,
++} from './PublicDatabaseBlock';
+ 
+ interface PublicContentRendererProps {
+   content: string;
+   resetKey: string;
++  databases?: Record<string, PublicDatabaseData>;
+ }
+ 
+-export default function PublicContentRenderer({ content, resetKey }: PublicContentRendererProps) {
++export default function PublicContentRenderer({
++  content,
++  resetKey,
++  databases = {},
++}: PublicContentRendererProps) {
+   const schema = useMemo(() => BlockNoteSchema.create({
+     blockSpecs: {
+       ...defaultBlockSpecs,
+@@ -30,6 +40,7 @@ export default function PublicContentRenderer({ content, resetKey }: PublicConte
+       column: ColumnBlockSpec(),
+       publicLink: PublicLinkBlockSpec(),
+       publicUnavailable: PublicUnavailableBlockSpec(),
++      publicDatabase: PublicDatabaseBlockSpec(),
+     },
+     inlineContentSpecs: {
+       ...defaultInlineContentSpecs,
+@@ -44,16 +55,18 @@ export default function PublicContentRenderer({ content, resetKey }: PublicConte
+   }, [resetKey]);
+ 
+   return (
+-    <div className="public-page-editor">
+-      <BlockNoteViewRaw
+-        editor={editor as any}
+-        editable={false}
+-        theme="light"
+-        slashMenu={false}
+-        sideMenu={false}
+-        formattingToolbar={false}
+-        linkToolbar={false}
+-      />
+-    </div>
++    <PublicDatabaseContext.Provider value={databases}>
++      <div className="public-page-editor">
++        <BlockNoteViewRaw
++          editor={editor as any}
++          editable={false}
++          theme="light"
++          slashMenu={false}
++          sideMenu={false}
++          formattingToolbar={false}
++          linkToolbar={false}
++        />
++      </div>
++    </PublicDatabaseContext.Provider>
+   );
+ }
+diff --git a/frontend/src/components/PublicPage/PublicDatabaseBlock.tsx b/frontend/src/components/PublicPage/PublicDatabaseBlock.tsx
+new file mode 100644
+index 0000000..22e49d1
+--- /dev/null
++++ b/frontend/src/components/PublicPage/PublicDatabaseBlock.tsx
+@@ -0,0 +1,135 @@
++import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
++import { createReactBlockSpec } from '@blocknote/react';
++
++import type { DatabaseDetail, DatabaseRow } from '../../api/databases';
++import type { PublicDatabaseData } from '../../api/publicPages';
++import DatabaseRenderer, { ColumnIconGlyph } from '../Editor/database/DatabaseRenderer';
++import { parseDatabaseMarkdown } from '../Editor/database/viewConfig';
++
++export const PublicDatabaseContext = createContext<Record<string, PublicDatabaseData>>({});
++
++function PublicDatabaseComponent({ block }: any) {
++  const databases = useContext(PublicDatabaseContext);
++  const data = databases[block.props.databaseKey || ''];
++  const rendererRef = useRef<HTMLDivElement>(null);
++  const [activeViewID, setActiveViewID] = useState(data?.default_view_id || '');
++
++  useEffect(() => {
++    if (!data?.views.length) return;
++    setActiveViewID((current) => {
++      if (data.views.some((view) => view.id === current)) return current;
++      return data.default_view_id || data.views[0].id;
++    });
++  }, [data]);
++
++  useEffect(() => {
++    rendererRef.current?.querySelectorAll<HTMLElement>('button, input, select, textarea, [role="button"]').forEach((element) => {
++      element.inert = true;
++      element.tabIndex = -1;
++      element.setAttribute('aria-disabled', 'true');
++    });
++  }, [activeViewID]);
++
++  const rendered = useMemo(() => {
++    if (!data) return null;
++    const viewData = data.views.find((view) => view.id === activeViewID) || data.views[0];
++    if (!viewData) return null;
++    const rows: DatabaseRow[] = viewData.rows.map((row) => ({
++      uuid: row.id,
++      values: row.values,
++    }));
++    const schema: DatabaseDetail = {
++      id: 'public-database',
++      name: data.title,
++      dir_name: '',
++      icon: data.icon,
++      description: '',
++      created_at: '',
++      column_count: viewData.columns.length,
++      row_count: rows.length,
++      columns: viewData.columns,
++    };
++    const view = parseDatabaseMarkdown(viewData.view_markdown).views[0];
++    return {
++      view,
++      publicData: { schema, rows },
++    };
++  }, [activeViewID, data]);
++
++  if (!data || !rendered?.view) return null;
++
++  const showTitle = rendered.view.showSourceTitle !== false;
++  const showViewTabs = data.views.length > 1 || !showTitle;
++  return (
++    <div className="akdb-block-shell public-database-block" contentEditable={false}>
++      {showTitle && (
++        <div className="akdb-block-header">
++          <div className="akdb-block-titlebar">
++            {data.icon && (
++              <div className="akdb-block-page-icon has-icon">
++                <span className="akdb-block-icon">{data.icon}</span>
++              </div>
++            )}
++            <div className={`akdb-block-title ${data.title ? 'has-title' : ''}`}>
++              <input
++                value={data.title}
++                readOnly
++                tabIndex={-1}
++                aria-label="数据库块名称"
++                style={{ width: `${Math.max(data.title.length || 0, 3)}em` }}
++              />
++            </div>
++          </div>
++        </div>
++      )}
++
++      {showViewTabs && (
++        <div className={`akdb-view-row ${!showTitle ? 'is-title-replacement' : ''}`}>
++          <div className="akdb-view-tabs" role="tablist" aria-label="公开数据库视图">
++            {data.views.map((view) => (
++              <button
++                key={view.id}
++                type="button"
++                role="tab"
++                aria-selected={view.id === activeViewID}
++                className={view.id === activeViewID ? 'is-active' : ''}
++                onClick={() => setActiveViewID(view.id)}
++              >
++                {view.icon && (
++                  <span className="akdb-view-tab-icon">
++                    <ColumnIconGlyph icon={view.icon} />
++                  </span>
++                )}
++                <span>{view.name || view.type}</span>
++              </button>
++            ))}
++          </div>
++        </div>
++      )}
++
++      <div ref={rendererRef} className="public-database-readonly">
++        <DatabaseRenderer
++          spaceSlug=""
++          dbId=""
++          blockId={block.id}
++          view={rendered.view}
++          readonly
++          columnControls={false}
++          temporaryColumnResize
++          publicData={rendered.publicData}
++        />
++      </div>
++    </div>
++  );
++}
++
++export const PublicDatabaseBlockSpec = createReactBlockSpec(
++  {
++    type: 'publicDatabase',
++    propSchema: {
++      databaseKey: { default: '' },
++    },
++    content: 'none',
++  },
++  { render: PublicDatabaseComponent },
++);
+diff --git a/frontend/src/pages/PublicPagePage.tsx b/frontend/src/pages/PublicPagePage.tsx
+index ffb571d..4feeab2 100644
+--- a/frontend/src/pages/PublicPagePage.tsx
++++ b/frontend/src/pages/PublicPagePage.tsx
+@@ -83,12 +83,13 @@ function PublicPageShell({
+ 
+ function PublicPageLoading() {
+   return (
+-    <PublicPageShell>
++    <div className="h-full overflow-y-auto bg-notion-bg text-notion-text">
++      <div className="h-11 border-b border-notion-border" aria-hidden="true" />
+       <div className="flex items-center justify-center gap-2 py-24 text-sm text-notion-textSecondary">
+         <Loader2 className="h-4 w-4 animate-spin" />
+         正在加载公开页面
+       </div>
+-    </PublicPageShell>
++    </div>
+   );
+ }
+ 
+@@ -329,6 +330,7 @@ export default function PublicPagePage() {
+             <PublicContentRenderer
+               content={page.content}
+               resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
++              databases={page.databases}
+             />
+           </div>
+         </div>
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index 7541545..60dd79c 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -4325,3 +4325,23 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
+   outline: none !important;
+   box-shadow: none !important;
+ }
++
++/* Public databases keep the original database appearance but no control surface. */
++.public-database-readonly button,
++.public-database-readonly input {
++  pointer-events: none !important;
++  cursor: default !important;
++}
++
++.public-database-readonly .akdb-board-head button {
++  display: none !important;
++}
++
++.public-database-readonly .akdb-row-gutter {
++  display: none !important;
++}
++
++.public-database-block .akdb-block-title input {
++  pointer-events: none !important;
++  cursor: default !important;
++}
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index 3e6bdd4..aa3ae53 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -772,6 +772,18 @@ export function markdownToBlocks(markdown: string, publicMode = false): PartialB
+         i++;
+         continue;
+       }
++
++      const publicDatabaseAttrs = matchSelfClosingTag(trimmed, 'public-database');
++      if (publicDatabaseAttrs?.['data-key']) {
++        pushBlock({
++          type: 'publicDatabase',
++          props: {
++            databaseKey: publicDatabaseAttrs['data-key'],
++          },
++        });
++        i++;
++        continue;
++      }
+     }
+ 
+     // Subpage: <sub-page data-id="uuid"></sub-page> (legacy: <!-- subpage:uuid -->)
+@@ -1393,6 +1405,12 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
+     case 'publicUnavailable':
+       return `<public-unavailable data-kind="${escapeHtmlAttribute(block.props?.kind || 'content')}"></public-unavailable>`;
+ 
++    case 'publicDatabase':
++      if (block.props?.databaseKey) {
++        return `<public-database data-key="${escapeHtmlAttribute(block.props.databaseKey)}"></public-database>`;
++      }
++      return '';
++
+     case 'subpage':
+       if (block.props?.pageId) {
+         return `<sub-page data-id="${block.props.pageId}"></sub-page>`;

@@ -52,9 +52,14 @@ interface Props {
   spaceSlug: string;
   dbId: string;
   blockId?: string;
+  publicData?: {
+    schema: DatabaseDetail;
+    rows: DatabaseRow[];
+  };
   view?: DatabaseViewConfig;
   readonly?: boolean;
   columnControls?: boolean;
+  temporaryColumnResize?: boolean;
   createRequest?: number;
   missingState?: ReactNode;
   onAvailabilityChange?: (available: boolean) => void;
@@ -102,10 +107,10 @@ export function requestDatabaseImmediateSync() {
   }, 0);
 }
 
-export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, readonly, columnControls = true, createRequest = 0, missingState, onAvailabilityChange, onSchemaChange, onOpenRow, onViewChange, onOpenViewSettings, onSelectionChange, onAddFilterColumn, onAddSortColumn, onGroupOptionsChange }: Props) {
-  const [schema, setSchema] = useState<DatabaseDetail | null>(null);
-  const [rows, setRows] = useState<DatabaseRow[]>([]);
-  const [loading, setLoading] = useState(true);
+export default function DatabaseRenderer({ spaceSlug, dbId, blockId, publicData, view, readonly, columnControls = true, temporaryColumnResize = false, createRequest = 0, missingState, onAvailabilityChange, onSchemaChange, onOpenRow, onViewChange, onOpenViewSettings, onSelectionChange, onAddFilterColumn, onAddSortColumn, onGroupOptionsChange }: Props) {
+  const [schema, setSchema] = useState<DatabaseDetail | null>(() => publicData?.schema || null);
+  const [rows, setRows] = useState<DatabaseRow[]>(() => publicData?.rows || []);
+  const [loading, setLoading] = useState(!publicData);
   const [addColumnOpen, setAddColumnOpen] = useState(false);
   const [columnMenuIndex, setColumnMenuIndex] = useState<number | null>(null);
   const [columnMenuSubmenu, setColumnMenuSubmenu] = useState<'type' | 'property' | null>(null);
@@ -180,6 +185,12 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
   }, []);
   useEffect(() => {
     let alive = true;
+    if (publicData) {
+      setUsers([]);
+      return () => {
+        alive = false;
+      };
+    }
     usersApi.list().then((next: User[]) => {
       if (alive) setUsers(next || []);
     }).catch(() => {
@@ -188,7 +199,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
     return () => {
       alive = false;
     };
-  }, []);
+  }, [publicData]);
   const applySchema = (nextSchema: DatabaseDetail | null) => {
     setSchema(nextSchema);
     onSchemaChange?.(nextSchema?.columns || []);
@@ -214,9 +225,16 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
   };
 
   useEffect(() => {
+    if (publicData) {
+      applySchema(publicData.schema);
+      setRows(publicData.rows);
+      setLoading(false);
+      onAvailabilityChange?.(true);
+      return;
+    }
     if (spaceSlug && dbId) refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [spaceSlug, dbId]);
+  }, [publicData, spaceSlug, dbId]);
 
   const visibleColumns = useMemo(() => {
     if (!schema) return [];
@@ -1344,7 +1362,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
   };
 
   const resizeColumn = (event: ReactPointerEvent, column: typeof visibleColumns[number], index: number) => {
-    if (readonly || !columnControls) return;
+    if (!temporaryColumnResize && (readonly || !columnControls)) return;
     event.preventDefault();
     event.stopPropagation();
     suppressNextHeaderClickRef.current = true;
@@ -1361,11 +1379,15 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
       const state = resizeColumnRef.current;
       if (state) {
         const width = Math.max(80, Math.round(state.startWidth + upEvent.clientX - state.startX));
-        const next = visibleColumns.map((item) => item.id === state.id ? { ...item, rule: { ...item.rule, width } } : item);
-        commitVisibleColumnRules(next);
+        if (temporaryColumnResize) {
+          setColumnWidthDrafts((prev) => ({ ...prev, [state.id]: width }));
+        } else {
+          const next = visibleColumns.map((item) => item.id === state.id ? { ...item, rule: { ...item.rule, width } } : item);
+          commitVisibleColumnRules(next);
+        }
       }
       resizeColumnRef.current = null;
-      setColumnWidthDrafts((prev) => {
+      if (!temporaryColumnResize) setColumnWidthDrafts((prev) => {
         const next = { ...prev };
         if (state) delete next[state.id];
         return next;
@@ -1704,7 +1726,10 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
               activeView.wrapContent ? 'is-wrap-content' : '',
               allTableGroupsCollapsed ? 'is-groups-collapsed' : '',
             ].filter(Boolean).join(' ')}
-            style={{ minWidth: allTableGroupsCollapsed ? 0 : tableMinWidth }}
+            style={{
+              minWidth: allTableGroupsCollapsed ? 0 : tableMinWidth,
+              width: temporaryColumnResize && !allTableGroupsCollapsed ? tableMinWidth : undefined,
+            }}
           >
             <colgroup>
               {visibleColumns.map((c, index) => <col key={c.id} style={{ width: columnWidth(c, index) }} />)}
@@ -1730,7 +1755,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
                       <span className="akdb-col-type"><ColumnIconGlyph icon={columnIconID(c.column)} /></span>
                       <span>{c.name}</span>
                     </span>
-                    {showColumnControls && (
+                    {(showColumnControls || temporaryColumnResize) && (
                       <span
                         className="akdb-col-resizer"
                         role="separator"
@@ -1814,7 +1839,7 @@ export default function DatabaseRenderer({ spaceSlug, dbId, blockId, view, reado
                               <span className="akdb-col-type"><ColumnIconGlyph icon={columnIconID(c.column)} /></span>
                               <span>{c.name}</span>
                             </span>
-                            {showColumnControls && (
+                            {(showColumnControls || temporaryColumnResize) && (
                               <span
                                 className="akdb-col-resizer"
                                 role="separator"

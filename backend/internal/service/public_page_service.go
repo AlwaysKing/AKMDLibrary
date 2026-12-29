@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/alwaysking/akmdlibrary/internal/model"
 	"github.com/alwaysking/akmdlibrary/internal/repository"
+	"github.com/alwaysking/akmdlibrary/internal/service/formula"
 )
 
 var (
@@ -38,7 +42,16 @@ var (
 	publicLegacySubpagePattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*subpage:([a-f0-9]{32})\s*-->[ \t]*$`)
 	publicPageRefPattern       = regexp.MustCompile(`(?m)^[ \t]*<page-ref\s+data-id="([a-f0-9]{32})"\s*></page-ref>[ \t]*$`)
 	publicLegacyPageRefPattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*pageref:([a-f0-9]{32})\s*-->[ \t]*$`)
-	publicDatabasePattern      = regexp.MustCompile(`(?ms)^[ \t]*<database\b[^>]*>[ \t]*\n.*?^[ \t]*</database>[ \t]*$`)
+	publicDatabasePattern      = regexp.MustCompile(`(?ms)^[ \t]*<database\s+([^>]*)>[ \t]*\r?\n(.*?)^[ \t]*</database>[ \t]*$`)
+	publicViewPattern          = regexp.MustCompile(`(?s)<view\s+([^>]*)>(.*?)</view>`)
+	publicTagAttrPattern       = regexp.MustCompile(`([a-zA-Z_:][-a-zA-Z0-9_:.]*)="([^"]*)"`)
+	publicViewSourcePattern    = regexp.MustCompile(`(?i)(\s(?:source|src)=")[^"]*(")`)
+	publicViewColumnPattern    = regexp.MustCompile(`(?s)<column>.*?</column>`)
+	publicViewRulePattern      = regexp.MustCompile(`(?s)<rule\s+[^>]*?/>`)
+	publicViewFilterPattern    = regexp.MustCompile(`(?s)<source-filter\b[^>]*>.*?</source-filter>`)
+	publicViewAdvancedPattern  = regexp.MustCompile(`(?s)<advanced-filter\b[^>]*?/>`)
+	publicViewSortPattern      = regexp.MustCompile(`(?s)<sort>.*?</sort>`)
+	publicViewLimitPattern     = regexp.MustCompile(`(?s)<limit>\d+</limit>`)
 	publicSyncedMirrorPattern  = regexp.MustCompile(`(?m)^[ \t]*<sync-block\b[^>]*\/>[ \t]*$`)
 	publicSyncedSourcePattern  = regexp.MustCompile(`(?ms)^[ \t]*<sync-block\b[^>]*>[ \t]*\n.*?^[ \t]*</sync-block>[ \t]*$`)
 	publicFileContentPattern   = regexp.MustCompile(`(?m)^[ \t]*<content\s+file="[^"]*"\s+lang="[^"]*"\s*(?:/>|>.*?</content>)[ \t]*$`)
@@ -49,27 +62,30 @@ var (
 )
 
 type PublicPageService struct {
-	repo          *repository.PublicPageRepository
-	spaceRepo     *repository.SpaceRepository
-	pageService   *PageService
-	secret        []byte
-	unlockLimiter *LoginLimiter
-	now           func() time.Time
+	repo            *repository.PublicPageRepository
+	spaceRepo       *repository.SpaceRepository
+	pageService     *PageService
+	databaseService *DatabaseService
+	secret          []byte
+	unlockLimiter   *LoginLimiter
+	now             func() time.Time
 }
 
 func NewPublicPageService(
 	repo *repository.PublicPageRepository,
 	spaceRepo *repository.SpaceRepository,
 	pageService *PageService,
+	databaseService *DatabaseService,
 	secret string,
 ) *PublicPageService {
 	return &PublicPageService{
-		repo:          repo,
-		spaceRepo:     spaceRepo,
-		pageService:   pageService,
-		secret:        []byte(secret),
-		unlockLimiter: NewLoginLimiter(),
-		now:           time.Now,
+		repo:            repo,
+		spaceRepo:       spaceRepo,
+		pageService:     pageService,
+		databaseService: databaseService,
+		secret:          []byte(secret),
+		unlockLimiter:   NewLoginLimiter(),
+		now:             time.Now,
 	}
 }
 
@@ -221,7 +237,7 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
 		}
 	}
 
-	content, err := s.sanitizePublicContent(publicPage, space, root, target.Content)
+	content, databases, err := s.sanitizePublicContent(publicPage, space, root, target.Content)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +263,7 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
 		IconLarge:     target.IconLarge,
 		CoverOffset:   target.CoverOffset,
 		Breadcrumb:    breadcrumb,
+		Databases:     databases,
 	}
 	if target.ID != root.ID {
 		view.ID = target.ID
@@ -374,14 +391,27 @@ func (s *PublicPageService) sanitizePublicContent(
 	space *model.Space,
 	root *model.Page,
 	content string,
-) (string, error) {
+) (string, map[string]model.PublicDatabase, error) {
 	// Escape directives that may already exist in user-authored content before
 	// emitting the server-generated public directives below.
-	for _, directive := range []string{"public-link", "public-unavailable"} {
+	for _, directive := range []string{"public-link", "public-unavailable", "public-database"} {
 		content = strings.ReplaceAll(content, "<"+directive, "&lt;"+directive)
 	}
 
-	content = publicDatabasePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
+	databases := map[string]model.PublicDatabase{}
+	content = publicDatabasePattern.ReplaceAllStringFunc(content, func(match string) string {
+		parts := publicDatabasePattern.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return "<public-unavailable data-kind=\"content\"></public-unavailable>"
+		}
+		database, ok := s.resolvePublicDatabase(space.Slug, parts[1], parts[2])
+		if !ok {
+			return "<public-unavailable data-kind=\"content\"></public-unavailable>"
+		}
+		key := fmt.Sprintf("database-%d", len(databases)+1)
+		databases[key] = database
+		return "<public-database data-key=\"" + key + "\"></public-database>"
+	})
 	content = publicSyncedSourcePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
 	content = publicSyncedMirrorPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
 	content = publicFileContentPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
@@ -400,7 +430,7 @@ func (s *PublicPageService) sanitizePublicContent(
 		publicPage, space, root, content, publicLegacyPageRefPattern, "page", true,
 	)
 	content = s.rewriteContentPageLinks(publicPage, space, root, content)
-	return s.rewriteContentAssetURLs(publicPage, space, root, content), nil
+	return s.rewriteContentAssetURLs(publicPage, space, root, content), databases, nil
 }
 
 func (s *PublicPageService) replacePublicReference(
@@ -434,6 +464,839 @@ func (s *PublicPageService) replacePublicReference(
 		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID +
 			"\" data-title=\"" + title + "\" data-icon=\"" + icon + "\"></public-link>"
 	})
+}
+
+func (s *PublicPageService) resolvePublicDatabase(
+	spaceSlug string,
+	blockAttrsText string,
+	viewsMarkdown string,
+) (model.PublicDatabase, bool) {
+	if s.databaseService == nil {
+		return model.PublicDatabase{}, false
+	}
+	blockAttrs := parsePublicTagAttributes(blockAttrsText)
+	fallbackSource := blockAttrs["src"]
+	if fallbackSource == "" {
+		fallbackSource = blockAttrs["source"]
+	}
+	detailCache := map[string]*model.DatabaseDetail{}
+	rowsCache := map[string]*model.DatabaseRowsResponse{}
+	publicViews := make([]model.PublicDatabaseView, 0)
+	var firstDetail *model.DatabaseDetail
+	for _, match := range publicViewPattern.FindAllStringSubmatch(viewsMarkdown, -1) {
+		if len(match) != 3 {
+			continue
+		}
+		attrs := parsePublicTagAttributes(match[1])
+		source := attrs["source"]
+		if source == "" {
+			source = attrs["src"]
+		}
+		if source == "" {
+			source = fallbackSource
+		}
+		if source == "" {
+			continue
+		}
+		detail := detailCache[source]
+		if detail == nil {
+			loadedDetail, err := s.databaseService.Get(spaceSlug, source)
+			if err != nil {
+				continue
+			}
+			detail = loadedDetail
+			detailCache[source] = detail
+			if firstDetail == nil {
+				firstDetail = detail
+			}
+		}
+		rows := rowsCache[source]
+		if rows == nil {
+			loadedRows, err := s.databaseService.ListRows(spaceSlug, source, 0, 0)
+			if err != nil {
+				continue
+			}
+			rows = loadedRows
+			rowsCache[source] = rows
+		}
+		publicView, ok := buildPublicDatabaseView(match[0], detail, rows)
+		if ok {
+			publicViews = append(publicViews, publicView)
+		}
+	}
+	if len(publicViews) == 0 {
+		return model.PublicDatabase{}, false
+	}
+	defaultViewID := blockAttrs["view"]
+	if defaultViewID == "" {
+		defaultViewID = publicViews[0].ID
+	} else {
+		matched := false
+		for _, view := range publicViews {
+			if view.ID == defaultViewID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			defaultViewID = publicViews[0].ID
+		}
+	}
+
+	title := blockAttrs["title"]
+	if title == "" && firstDetail != nil {
+		title = firstDetail.Name
+	}
+	icon := blockAttrs["icon"]
+	if icon == "" && firstDetail != nil {
+		icon = firstDetail.Icon
+	}
+	return model.PublicDatabase{
+		Title:         title,
+		Icon:          icon,
+		DefaultViewID: defaultViewID,
+		Views:         publicViews,
+	}, true
+}
+
+func buildPublicDatabaseView(
+	viewMarkdown string,
+	detail *model.DatabaseDetail,
+	rows *model.DatabaseRowsResponse,
+) (model.PublicDatabaseView, bool) {
+	viewMatch := publicViewPattern.FindStringSubmatch(viewMarkdown)
+	if len(viewMatch) != 3 {
+		return model.PublicDatabaseView{}, false
+	}
+	view := parsePublicDatabaseView(viewMatch[1], viewMatch[2])
+
+	columns := make([]model.DatabaseColumn, 0, len(detail.Columns))
+	secretColumns := make(map[string]bool)
+	columnByID := make(map[string]model.DatabaseColumn, len(detail.Columns))
+	sanitizedColumnByID := make(map[string]model.DatabaseColumn, len(detail.Columns))
+	for _, column := range detail.Columns {
+		sanitized := column
+		sanitized.Default = nil
+		if column.Config != nil {
+			sanitized.Config = make(map[string]any)
+			for key, value := range column.Config {
+				if _, allowed := publicDatabaseConfigKeys[key]; allowed {
+					sanitized.Config[key] = value
+				}
+			}
+		}
+		if column.Type == "text" && boolConfigValue(column.Config, "secret") {
+			secretColumns[column.ID] = true
+		}
+		columns = append(columns, sanitized)
+		columnByID[column.ID] = column
+		sanitizedColumnByID[column.ID] = sanitized
+	}
+
+	visibleColumns := make([]model.DatabaseColumn, 0, len(view.visiblePropertyIDs))
+	visibleColumnSet := make(map[string]bool)
+	for _, columnID := range view.visiblePropertyIDs {
+		if column, ok := sanitizedColumnByID[columnID]; ok && !visibleColumnSet[columnID] {
+			visibleColumns = append(visibleColumns, column)
+			visibleColumnSet[columnID] = true
+		}
+	}
+	if len(visibleColumns) == 0 {
+		visibleColumns = append(visibleColumns, columns...)
+		for _, column := range visibleColumns {
+			visibleColumnSet[column.ID] = true
+		}
+	}
+	outputColumns := append([]model.DatabaseColumn(nil), visibleColumns...)
+	outputColumnSet := make(map[string]bool, len(outputColumns)+len(view.dependencyPropertyIDs))
+	for _, column := range outputColumns {
+		outputColumnSet[column.ID] = true
+	}
+	for _, columnID := range view.dependencyPropertyIDs {
+		if column, ok := sanitizedColumnByID[columnID]; ok && !outputColumnSet[columnID] {
+			outputColumns = append(outputColumns, column)
+			outputColumnSet[columnID] = true
+		}
+	}
+	hasSecretColumns := len(secretColumns) > 0
+
+	projected := make([]publicDatabaseProjectedRow, 0, len(rows.Rows))
+	for _, row := range rows.Rows {
+		props := make(map[string]any, len(columns)*2)
+		for _, column := range columns {
+			value := row.Values[column.ID]
+			props[column.ID] = value
+			if column.Name != "" {
+				props[column.Name] = value
+			}
+		}
+		for _, column := range columns {
+			if column.Type != "formula" {
+				continue
+			}
+			var value any
+			if hasSecretColumns {
+				value = "••••••"
+			} else {
+				expr := fmt.Sprint(column.Config["formula"])
+				evaluated, evalErr := formula.Eval(expr, props)
+				if evalErr != nil {
+					value = ""
+				} else {
+					value = evaluated
+				}
+			}
+			props[column.ID] = value
+			if column.Name != "" {
+				props[column.Name] = value
+			}
+		}
+		projected = append(projected, publicDatabaseProjectedRow{
+			row:   row,
+			props: props,
+		})
+	}
+	projected = filterPublicDatabaseRows(projected, view, columnByID)
+	sortPublicDatabaseRows(projected, view, columnByID)
+	if view.limit > 0 && len(projected) > view.limit {
+		projected = projected[:view.limit]
+	}
+
+	publicRows := make([]model.PublicDatabaseRow, 0, len(projected))
+	for index, item := range projected {
+		values := make(map[string]string, len(outputColumns))
+		for _, column := range outputColumns {
+			if secretColumns[column.ID] || (column.Type == "formula" && hasSecretColumns) {
+				values[column.ID] = "••••••"
+				continue
+			}
+			value := item.props[column.ID]
+			if value == nil {
+				values[column.ID] = ""
+			} else {
+				values[column.ID] = fmt.Sprint(value)
+			}
+		}
+		publicRows = append(publicRows, model.PublicDatabaseRow{
+			ID:     fmt.Sprintf("row-%d", index+1),
+			Values: values,
+		})
+	}
+	publicColumns := make([]model.DatabaseColumn, 0, len(outputColumns))
+	for _, column := range outputColumns {
+		sanitized := column
+		if column.Config != nil {
+			sanitized.Config = make(map[string]any, len(column.Config))
+			for key, value := range column.Config {
+				sanitized.Config[key] = value
+			}
+		}
+		if sanitized.Type == "formula" {
+			sanitized.Config["formula"] = fmt.Sprintf(`prop(%q)`, column.ID)
+		}
+		publicColumns = append(publicColumns, sanitized)
+	}
+
+	viewAttrs := parsePublicTagAttributes(viewMatch[1])
+	return model.PublicDatabaseView{
+		ID:           viewAttrs["id"],
+		Type:         viewAttrs["type"],
+		Name:         viewAttrs["name"],
+		Icon:         viewAttrs["icon"],
+		ViewMarkdown: sanitizePublicDatabaseView(viewMarkdown, view.visibleRules),
+		Columns:      publicColumns,
+		Rows:         publicRows,
+	}, true
+}
+
+var publicDatabaseConfigKeys = map[string]struct{}{
+	"align":             {},
+	"checkbox_style":    {},
+	"display_as":        {},
+	"display_style":     {},
+	"format":            {},
+	"formula":           {},
+	"groups":            {},
+	"max_length":        {},
+	"multiple":          {},
+	"number_color":      {},
+	"number_divide_by":  {},
+	"number_show_value": {},
+	"options":           {},
+	"precision":         {},
+	"required":          {},
+	"secret":            {},
+	"unit":              {},
+}
+
+func parsePublicTagAttributes(text string) map[string]string {
+	attrs := make(map[string]string)
+	for _, match := range publicTagAttrPattern.FindAllStringSubmatch(text, -1) {
+		if len(match) != 3 {
+			continue
+		}
+		attrs[match[1]] = html.UnescapeString(match[2])
+	}
+	return attrs
+}
+
+func boolConfigValue(config map[string]any, key string) bool {
+	if config == nil {
+		return false
+	}
+	value, ok := config[key].(bool)
+	return ok && value
+}
+
+type publicDatabaseColumnRule struct {
+	property string
+	rawRule  string
+	hidden   bool
+}
+
+type publicDatabaseFilterRule struct {
+	property string
+	op       string
+	value    any
+}
+
+type publicDatabaseSortRule struct {
+	property string
+	desc     bool
+}
+
+type publicDatabaseViewConfig struct {
+	viewType              string
+	visibleRules          []string
+	visiblePropertyIDs    []string
+	dependencyPropertyIDs []string
+	filters               []publicDatabaseFilterRule
+	advancedFilter        map[string]any
+	sorts                 []publicDatabaseSortRule
+	limit                 int
+}
+
+type publicDatabaseProjectedRow struct {
+	row   model.DatabaseRow
+	props map[string]any
+}
+
+func parsePublicDatabaseView(attrsText, body string) publicDatabaseViewConfig {
+	attrs := parsePublicTagAttributes(attrsText)
+	view := publicDatabaseViewConfig{viewType: attrs["type"]}
+	columnBlock := publicViewColumnPattern.FindString(body)
+	for _, match := range publicViewRulePattern.FindAllString(columnBlock, -1) {
+		attrs := parsePublicTagAttributes(match)
+		property := attrs["property"]
+		if property == "" {
+			continue
+		}
+		hidden := strings.EqualFold(attrs["hidden"], "true")
+		if !hidden {
+			view.visibleRules = append(view.visibleRules, match)
+			view.visiblePropertyIDs = append(view.visiblePropertyIDs, property)
+		}
+	}
+
+	if filterBlock := publicViewFilterPattern.FindString(body); filterBlock != "" {
+		for _, match := range publicViewRulePattern.FindAllString(filterBlock, -1) {
+			attrs := parsePublicTagAttributes(match)
+			if attrs["property"] == "" {
+				continue
+			}
+			view.filters = append(view.filters, publicDatabaseFilterRule{
+				property: attrs["property"],
+				op:       attrs["op"],
+				value:    decodePublicFilterValue(attrs["value"]),
+			})
+		}
+	}
+	if advanced := publicViewAdvancedPattern.FindString(body); advanced != "" {
+		attrs := parsePublicTagAttributes(advanced)
+		if raw := attrs["value"]; raw != "" {
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
+				view.advancedFilter = decoded
+			}
+		}
+	}
+	if sortBlock := publicViewSortPattern.FindString(body); sortBlock != "" {
+		for _, match := range publicViewRulePattern.FindAllString(sortBlock, -1) {
+			attrs := parsePublicTagAttributes(match)
+			if attrs["property"] == "" {
+				continue
+			}
+			view.sorts = append(view.sorts, publicDatabaseSortRule{
+				property: attrs["property"],
+				desc:     attrs["dir"] == "desc",
+			})
+		}
+	}
+	if limitMatch := publicViewLimitPattern.FindStringSubmatch(body); len(limitMatch) == 2 {
+		view.limit, _ = strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(limitMatch[0], "<limit>"), "</limit>"))
+	}
+	propertyForTag := func(tag string) string {
+		match := regexp.MustCompile(`(?s)<` + regexp.QuoteMeta(tag) + `\b[^>]*?/?>`).FindString(body)
+		return parsePublicTagAttributes(match)["property"]
+	}
+	if property := propertyForTag("group-by"); property != "" {
+		view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
+	}
+	switch view.viewType {
+	case "gallery":
+		if property := propertyForTag("cover"); property != "" {
+			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
+		}
+	case "calendar":
+		if property := propertyForTag("date"); property != "" {
+			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
+		}
+	case "timeline":
+		if property := propertyForTag("start-date"); property != "" {
+			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
+		}
+		if property := propertyForTag("end-date"); property != "" {
+			view.dependencyPropertyIDs = append(view.dependencyPropertyIDs, property)
+		}
+	}
+	return view
+}
+
+func sanitizePublicDatabaseView(markdown string, visibleRules []string) string {
+	columnBlock := "<column>\n" + strings.Join(visibleRules, "\n") + "\n</column>"
+	if len(visibleRules) == 0 {
+		columnBlock = ""
+	}
+	markdown = publicViewColumnPattern.ReplaceAllString(markdown, columnBlock)
+	markdown = publicViewFilterPattern.ReplaceAllString(markdown, "")
+	markdown = publicViewAdvancedPattern.ReplaceAllString(markdown, "")
+	markdown = publicViewSortPattern.ReplaceAllString(markdown, "")
+	markdown = publicViewLimitPattern.ReplaceAllString(markdown, "")
+	return publicViewSourcePattern.ReplaceAllString(markdown, `$1$2`)
+}
+
+func decodePublicFilterValue(raw string) any {
+	if raw == "" {
+		return ""
+	}
+	if raw == "true" {
+		return true
+	}
+	if raw == "false" {
+		return false
+	}
+	if strings.HasPrefix(raw, "[") {
+		var values []any
+		if err := json.Unmarshal([]byte(raw), &values); err == nil {
+			return values
+		}
+	}
+	return raw
+}
+
+func filterPublicDatabaseRows(
+	rows []publicDatabaseProjectedRow,
+	view publicDatabaseViewConfig,
+	columns map[string]model.DatabaseColumn,
+) []publicDatabaseProjectedRow {
+	if len(view.filters) == 0 && view.advancedFilter == nil {
+		return rows
+	}
+	result := make([]publicDatabaseProjectedRow, 0, len(rows))
+	for _, row := range rows {
+		matchesFlat := true
+		for _, filter := range view.filters {
+			if !matchesPublicDatabaseFilter(row, filter, columns[filter.property]) {
+				matchesFlat = false
+				break
+			}
+		}
+		if !matchesFlat {
+			continue
+		}
+		if view.advancedFilter != nil && !matchesPublicAdvancedFilter(row, view.advancedFilter, columns) {
+			continue
+		}
+		result = append(result, row)
+	}
+	return result
+}
+
+func matchesPublicAdvancedFilter(
+	row publicDatabaseProjectedRow,
+	group map[string]any,
+	columns map[string]model.DatabaseColumn,
+) bool {
+	children, _ := group["children"].([]any)
+	if len(children) == 0 {
+		return true
+	}
+	op := fmt.Sprint(group["op"])
+	for _, child := range children {
+		node, _ := child.(map[string]any)
+		matches := false
+		if fmt.Sprint(node["type"]) == "group" {
+			matches = matchesPublicAdvancedFilter(row, node, columns)
+		} else if rule, ok := node["rule"].(map[string]any); ok {
+			matches = matchesPublicDatabaseFilter(row, publicDatabaseFilterRule{
+				property: fmt.Sprint(rule["property"]),
+				op:       fmt.Sprint(rule["op"]),
+				value:    rule["value"],
+			}, columns[fmt.Sprint(rule["property"])])
+		}
+		if op == "or" && matches {
+			return true
+		}
+		if op != "or" && !matches {
+			return false
+		}
+	}
+	return op != "or"
+}
+
+func matchesPublicDatabaseFilter(
+	item publicDatabaseProjectedRow,
+	filter publicDatabaseFilterRule,
+	column model.DatabaseColumn,
+) bool {
+	raw := strings.TrimSpace(fmt.Sprint(item.props[filter.property]))
+	if raw == "<nil>" {
+		raw = ""
+	}
+	empty := raw == ""
+	if column.Type == "multi_select" || column.Type == "linked" {
+		empty = len(publicMultiValues(raw)) == 0
+	}
+	if filter.op == "is_empty" {
+		return empty
+	}
+	if filter.op == "is_not_empty" {
+		return !empty
+	}
+	if column.Type == "checkbox" {
+		matched := raw == "true"
+		if strings.EqualFold(fmt.Sprint(filter.value), "false") {
+			matched = !matched
+		}
+		if filter.op == "not_equals" {
+			return !matched
+		}
+		return matched
+	}
+	if column.Type == "select" || column.Type == "status" || column.Type == "multi_select" || column.Type == "person" {
+		selected := publicFilterValues(filter.value)
+		if len(selected) == 0 {
+			return true
+		}
+		values := publicMultiValues(raw)
+		matched := false
+		for _, candidate := range selected {
+			for _, value := range values {
+				if value == candidate {
+					matched = true
+				}
+			}
+		}
+		if filter.op == "not_equals" || filter.op == "not_contains" {
+			return !matched
+		}
+		return matched
+	}
+	if column.Type == "date" || column.Type == "created_time" || column.Type == "last_edited_time" {
+		return matchesPublicDateFilter(raw, filter.op, filter.value)
+	}
+
+	text := strings.ToLower(raw)
+	needle := strings.ToLower(strings.TrimSpace(fmt.Sprint(filter.value)))
+	if needle == "" || needle == "<nil>" {
+		return true
+	}
+	switch filter.op {
+	case "equals":
+		return text == needle
+	case "not_equals":
+		return text != needle
+	case "not_contains":
+		return !strings.Contains(text, needle)
+	case "starts_with":
+		return strings.HasPrefix(text, needle)
+	case "ends_with":
+		return strings.HasSuffix(text, needle)
+	default:
+		return strings.Contains(text, needle)
+	}
+}
+
+func publicFilterValues(value any) []string {
+	switch typed := value.(type) {
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			out = append(out, fmt.Sprint(item))
+		}
+		return out
+	case []string:
+		return typed
+	case string:
+		if typed == "" {
+			return nil
+		}
+		if strings.HasPrefix(typed, "[") {
+			var decoded []any
+			if err := json.Unmarshal([]byte(typed), &decoded); err == nil {
+				return publicFilterValues(decoded)
+			}
+		}
+		return strings.Split(typed, ",")
+	default:
+		if value == nil {
+			return nil
+		}
+		return []string{fmt.Sprint(value)}
+	}
+}
+
+func publicMultiValues(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		var values []any
+		if err := json.Unmarshal([]byte(raw), &values); err == nil {
+			return publicFilterValues(values)
+		}
+	}
+	if strings.Contains(raw, ",") {
+		return strings.Split(raw, ",")
+	}
+	return []string{raw}
+}
+
+func matchesPublicDateFilter(raw, op string, value any) bool {
+	date, ok := parsePublicFilterDate(raw)
+	if !ok {
+		return false
+	}
+	if op == "relative_to_today" {
+		start, end := publicRelativeDateRange(fmt.Sprint(value))
+		return !date.Before(start) && !date.After(end)
+	}
+	values := publicFilterValues(value)
+	if op == "between" {
+		if len(values) < 2 {
+			return true
+		}
+		start, startOK := parsePublicFilterDate(values[0])
+		end, endOK := parsePublicFilterDate(values[1])
+		if !startOK || !endOK {
+			return true
+		}
+		if end.Before(start) {
+			start, end = end, start
+		}
+		return !date.Before(start) && !date.After(end)
+	}
+	targetRaw := ""
+	if len(values) > 0 {
+		targetRaw = values[0]
+	}
+	target, ok := parsePublicFilterDate(targetRaw)
+	if !ok {
+		return true
+	}
+	switch op {
+	case "before":
+		return date.Before(target)
+	case "after":
+		return date.After(target)
+	case "on_or_before":
+		return !date.After(target)
+	case "on_or_after":
+		return !date.Before(target)
+	case "not_equals":
+		return !date.Equal(target)
+	default:
+		return date.Equal(target)
+	}
+}
+
+func parsePublicFilterDate(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	switch raw {
+	case "date_shortcut:today":
+		return today, true
+	case "date_shortcut:tomorrow":
+		return today.AddDate(0, 0, 1), true
+	case "date_shortcut:yesterday":
+		return today.AddDate(0, 0, -1), true
+	case "date_shortcut:last_week":
+		return today.AddDate(0, 0, -7), true
+	case "date_shortcut:next_week":
+		return today.AddDate(0, 0, 7), true
+	case "date_shortcut:last_month":
+		return addPublicCalendarMonths(today, -1), true
+	case "date_shortcut:next_month":
+		return addPublicCalendarMonths(today, 1), true
+	}
+	if seconds, err := strconv.ParseFloat(raw, 64); err == nil {
+		whole := int64(seconds)
+		parsed := time.Unix(whole, int64((seconds-float64(whole))*1e9))
+		return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, parsed.Location()), true
+	}
+	for _, layout := range []string{"2006-01-02", time.RFC3339Nano, "2006-01-02 15:04:05", time.RFC1123} {
+		if parsed, err := time.ParseInLocation(layout, raw, now.Location()); err == nil {
+			return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, now.Location()), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func publicRelativeDateRange(value string) (time.Time, time.Time) {
+	parts := strings.Split(value, "_")
+	rawPrefix := ""
+	if len(parts) > 0 {
+		rawPrefix = parts[0]
+	}
+	count := 1
+	unit := "week"
+	if len(parts) > 1 {
+		if parsed, err := strconv.Atoi(parts[1]); err == nil {
+			count = max(1, parsed)
+			if len(parts) > 2 {
+				unit = parts[2]
+			}
+		} else {
+			unit = parts[1]
+		}
+	}
+	prefix := "this"
+	if rawPrefix == "last" || rawPrefix == "next" || rawPrefix == "past" || rawPrefix == "future" {
+		prefix = rawPrefix
+	}
+	switch unit {
+	case "day", "month", "year":
+	default:
+		unit = "week"
+	}
+
+	now := time.Now()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	end := start
+	if prefix == "past" || prefix == "future" {
+		days := count
+		switch unit {
+		case "month":
+			days = 31 * count
+		case "year":
+			days = 366 * count
+		case "week":
+			days = 7 * count
+		}
+		if prefix == "past" {
+			return start.AddDate(0, 0, -days), start
+		}
+		return start, start.AddDate(0, 0, days)
+	}
+
+	switch unit {
+	case "week":
+		weekday := (int(start.Weekday()) + 6) % 7
+		start = start.AddDate(0, 0, -weekday)
+		end = start.AddDate(0, 0, 6)
+	case "month":
+		start = time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, start.Location())
+		end = start.AddDate(0, 1, -1)
+	case "year":
+		start = time.Date(start.Year(), time.January, 1, 0, 0, 0, 0, start.Location())
+		end = time.Date(start.Year(), time.December, 31, 0, 0, 0, 0, start.Location())
+	}
+	shift := 0
+	if prefix == "last" {
+		shift = -1
+	} else if prefix == "next" {
+		shift = 1
+	}
+	if shift != 0 {
+		switch unit {
+		case "day":
+			start = start.AddDate(0, 0, shift)
+			end = start
+		case "week":
+			start = start.AddDate(0, 0, 7*shift)
+			end = end.AddDate(0, 0, 7*shift)
+		case "month":
+			start = start.AddDate(0, shift, 0)
+			end = start.AddDate(0, 1, -1)
+		case "year":
+			start = start.AddDate(shift, 0, 0)
+			end = start.AddDate(1, 0, -1)
+		}
+	}
+	return start, end
+}
+
+func addPublicCalendarMonths(date time.Time, months int) time.Time {
+	target := time.Date(date.Year(), date.Month()+time.Month(months), 1, 0, 0, 0, 0, date.Location())
+	lastDay := time.Date(target.Year(), target.Month()+1, 0, 0, 0, 0, 0, date.Location()).Day()
+	day := date.Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(target.Year(), target.Month(), day, 0, 0, 0, 0, date.Location())
+}
+
+func sortPublicDatabaseRows(
+	rows []publicDatabaseProjectedRow,
+	view publicDatabaseViewConfig,
+	columns map[string]model.DatabaseColumn,
+) {
+	if len(view.sorts) == 0 {
+		return
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		for _, rule := range view.sorts {
+			column := columns[rule.property]
+			left := rows[i].props[rule.property]
+			right := rows[j].props[rule.property]
+			comparison := comparePublicDatabaseValues(left, right, column.Type)
+			if comparison == 0 {
+				continue
+			}
+			if rule.desc {
+				return comparison > 0
+			}
+			return comparison < 0
+		}
+		return false
+	})
+}
+
+func comparePublicDatabaseValues(left, right any, columnType string) int {
+	leftText := fmt.Sprint(left)
+	rightText := fmt.Sprint(right)
+	if columnType == "number" {
+		leftNumber, leftErr := strconv.ParseFloat(leftText, 64)
+		rightNumber, rightErr := strconv.ParseFloat(rightText, 64)
+		if leftErr == nil && rightErr == nil {
+			switch {
+			case leftNumber < rightNumber:
+				return -1
+			case leftNumber > rightNumber:
+				return 1
+			default:
+				return 0
+			}
+		}
+	}
+	leftText = strings.ToLower(leftText)
+	rightText = strings.ToLower(rightText)
+	return strings.Compare(leftText, rightText)
 }
 
 func (s *PublicPageService) rewritePublicAssetURL(

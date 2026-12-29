@@ -1,0 +1,13 @@
+M  backend/internal/app/app.go
+M  backend/internal/model/public_page.go
+M  backend/internal/service/public_page_service.go
+M  backend/internal/service/public_page_service_test.go
+M  frontend/src/api/publicPages.ts
+M  frontend/src/components/Editor/database/DatabaseRenderer.tsx
+M  frontend/src/components/PublicPage/PublicContentRenderer.tsx
+A  frontend/src/components/PublicPage/PublicDatabaseBlock.tsx
+M  frontend/src/pages/PublicPagePage.tsx
+M  frontend/src/styles/globals.css
+M  frontend/src/utils/markdown.ts
+?? .patches/pre-commit-public-database-view-20261230-002357-status.txt
+?? .patches/pre-commit-public-database-view-20261230-002357.patch

@@ -772,6 +772,18 @@ export function markdownToBlocks(markdown: string, publicMode = false): PartialB
         i++;
         continue;
       }
+
+      const publicDatabaseAttrs = matchSelfClosingTag(trimmed, 'public-database');
+      if (publicDatabaseAttrs?.['data-key']) {
+        pushBlock({
+          type: 'publicDatabase',
+          props: {
+            databaseKey: publicDatabaseAttrs['data-key'],
+          },
+        });
+        i++;
+        continue;
+      }
     }
 
     // Subpage: <sub-page data-id="uuid"></sub-page> (legacy: <!-- subpage:uuid -->)
@@ -1392,6 +1404,12 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
 
     case 'publicUnavailable':
       return `<public-unavailable data-kind="${escapeHtmlAttribute(block.props?.kind || 'content')}"></public-unavailable>`;
+
+    case 'publicDatabase':
+      if (block.props?.databaseKey) {
+        return `<public-database data-key="${escapeHtmlAttribute(block.props.databaseKey)}"></public-database>`;
+      }
+      return '';
 
     case 'subpage':
       if (block.props?.pageId) {

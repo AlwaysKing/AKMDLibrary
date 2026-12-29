@@ -4325,3 +4325,23 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
   outline: none !important;
   box-shadow: none !important;
 }
+
+/* Public databases keep the original database appearance but no control surface. */
+.public-database-readonly button,
+.public-database-readonly input {
+  pointer-events: none !important;
+  cursor: default !important;
+}
+
+.public-database-readonly .akdb-board-head button {
+  display: none !important;
+}
+
+.public-database-readonly .akdb-row-gutter {
+  display: none !important;
+}
+
+.public-database-block .akdb-block-title input {
+  pointer-events: none !important;
+  cursor: default !important;
+}

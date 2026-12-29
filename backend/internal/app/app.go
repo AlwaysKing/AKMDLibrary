@@ -151,6 +151,7 @@ func New(cfg Config) (*App, error) {
 		publicPageRepo,
 		spaceRepo,
 		pageService,
+		databaseService,
 		cfg.JWTSecret,
 	)
 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)

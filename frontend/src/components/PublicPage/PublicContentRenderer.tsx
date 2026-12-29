@@ -11,17 +11,27 @@ import { markdownToBlocks } from '../../utils/markdown';
 import { MarkBlockSpec } from '../Editor/MarkBlock';
 import { ColumnBlockSpec, ColumnListBlockSpec } from '../Editor/ColumnListBlock';
 import { InlineCheckboxSpec } from '../Editor/InlineCheckbox';
+import type { PublicDatabaseData } from '../../api/publicPages';
 import {
   PublicLinkBlockSpec,
   PublicUnavailableBlockSpec,
 } from './PublicBlockSpecs';
+import {
+  PublicDatabaseBlockSpec,
+  PublicDatabaseContext,
+} from './PublicDatabaseBlock';
 
 interface PublicContentRendererProps {
   content: string;
   resetKey: string;
+  databases?: Record<string, PublicDatabaseData>;
 }
 
-export default function PublicContentRenderer({ content, resetKey }: PublicContentRendererProps) {
+export default function PublicContentRenderer({
+  content,
+  resetKey,
+  databases = {},
+}: PublicContentRendererProps) {
   const schema = useMemo(() => BlockNoteSchema.create({
     blockSpecs: {
       ...defaultBlockSpecs,
@@ -30,6 +40,7 @@ export default function PublicContentRenderer({ content, resetKey }: PublicConte
       column: ColumnBlockSpec(),
       publicLink: PublicLinkBlockSpec(),
       publicUnavailable: PublicUnavailableBlockSpec(),
+      publicDatabase: PublicDatabaseBlockSpec(),
     },
     inlineContentSpecs: {
       ...defaultInlineContentSpecs,
@@ -44,16 +55,18 @@ export default function PublicContentRenderer({ content, resetKey }: PublicConte
   }, [resetKey]);
 
   return (
-    <div className="public-page-editor">
-      <BlockNoteViewRaw
-        editor={editor as any}
-        editable={false}
-        theme="light"
-        slashMenu={false}
-        sideMenu={false}
-        formattingToolbar={false}
-        linkToolbar={false}
-      />
-    </div>
+    <PublicDatabaseContext.Provider value={databases}>
+      <div className="public-page-editor">
+        <BlockNoteViewRaw
+          editor={editor as any}
+          editable={false}
+          theme="light"
+          slashMenu={false}
+          sideMenu={false}
+          formattingToolbar={false}
+          linkToolbar={false}
+        />
+      </div>
+    </PublicDatabaseContext.Provider>
   );
 }

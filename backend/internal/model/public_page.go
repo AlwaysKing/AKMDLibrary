@@ -47,11 +47,34 @@ type PublicPageView struct {
 	IconLarge     bool                       `json:"icon_large"`
 	CoverOffset   int                        `json:"cover_offset"`
 	Breadcrumb    []PublicPageBreadcrumbItem `json:"breadcrumb"`
+	Databases     map[string]PublicDatabase  `json:"databases,omitempty"`
 }
 
 type PublicPageBreadcrumbItem struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
+}
+
+type PublicDatabase struct {
+	Title         string               `json:"title"`
+	Icon          string               `json:"icon,omitempty"`
+	DefaultViewID string               `json:"default_view_id"`
+	Views         []PublicDatabaseView `json:"views"`
+}
+
+type PublicDatabaseView struct {
+	ID           string              `json:"id"`
+	Type         string              `json:"type"`
+	Name         string              `json:"name"`
+	Icon         string              `json:"icon,omitempty"`
+	ViewMarkdown string              `json:"view_markdown"`
+	Columns      []DatabaseColumn    `json:"columns"`
+	Rows         []PublicDatabaseRow `json:"rows"`
+}
+
+type PublicDatabaseRow struct {
+	ID     string            `json:"id"`
+	Values map[string]string `json:"values"`
 }
 
 type PublicPageUnlockResponse struct {
