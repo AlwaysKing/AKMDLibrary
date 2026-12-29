@@ -28,6 +28,13 @@ export interface PublicPageView {
   content: string;
   allow_subpages: boolean;
   is_root: boolean;
+  full_page: boolean;
+  icon_large: boolean;
+  cover_offset: number;
+  breadcrumb: Array<{
+    id: string;
+    title: string;
+  }>;
 }
 
 export class PublicPageApiError extends Error {

@@ -1,7 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
-  ArrowLeft,
   FileText,
   Globe2,
   Loader2,
@@ -17,16 +16,65 @@ import {
 } from '../api/publicPages';
 import PublicContentRenderer from '../components/PublicPage/PublicContentRenderer';
 
-function PublicPageShell({ children }: { children: React.ReactNode }) {
+function PublicPageShell({
+  children,
+  fullWidth = false,
+  accessKey,
+  breadcrumb = [],
+}: {
+  children: React.ReactNode;
+  fullWidth?: boolean;
+  accessKey?: string;
+  breadcrumb?: PublicPageView['breadcrumb'];
+}) {
+  const hasBreadcrumb = !!accessKey && breadcrumb.length > 0;
+  const publicPath = (pageId: string, index: number) => (
+    index === 0
+      ? `/public/${accessKey}`
+      : `/public/${accessKey}/${encodeURIComponent(pageId)}`
+  );
+
   return (
-    <div className="h-full overflow-y-auto bg-[#f7f7f5] text-[#37352f]">
-      <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur">
-        <div className="mx-auto flex h-12 max-w-5xl items-center gap-2 px-5 text-sm font-medium text-notion-text">
-          <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
-          <span>AKMDLibrary 公开页面</span>
+    <div className="h-full overflow-y-auto bg-notion-bg text-notion-text">
+      <header className="sticky top-0 z-20 h-11 border-b border-notion-border bg-notion-bg/95 backdrop-blur">
+        <div className="flex h-full items-center gap-2 px-4 text-sm text-notion-textSecondary">
+          {hasBreadcrumb ? (
+            <>
+              <nav aria-label="公开页面路径" className="flex min-w-0 items-center gap-1">
+                <span className="flex shrink-0 items-center gap-1.5 px-1.5 py-0.5 text-notion-textSecondary">
+                  <Globe2 className="h-4 w-4" strokeWidth={1.8} />
+                  AKMDLibrary
+                </span>
+                {breadcrumb.map((item, index) => (
+                  <span key={item.id} className="flex min-w-0 items-center gap-1">
+                    <span className="shrink-0 text-notion-border" aria-hidden="true">/</span>
+                    {index === breadcrumb.length - 1 ? (
+                      <span className="max-w-[240px] truncate px-1 text-notion-text" aria-current="page">
+                        {item.title || '未命名页面'}
+                      </span>
+                    ) : (
+                      <Link
+                        to={publicPath(item.id, index)}
+                        className="max-w-[180px] truncate rounded px-1.5 py-0.5 text-notion-textSecondary no-underline transition-colors hover:bg-notion-hover hover:text-notion-text"
+                      >
+                        {item.title || '未命名页面'}
+                      </Link>
+                    )}
+                  </span>
+                ))}
+              </nav>
+            </>
+          ) : (
+            <>
+              <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
+              <span>AKMDLibrary</span>
+              <span className="text-notion-border">/</span>
+              <span>公开页面</span>
+            </>
+          )}
         </div>
       </header>
-      <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
+      <main className={fullWidth ? 'w-full' : 'mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14'}>
         {children}
       </main>
     </div>
@@ -228,41 +276,64 @@ export default function PublicPagePage() {
   }
 
   const iconIsImage = !!page.icon && (page.icon.startsWith('/') || page.icon.startsWith('http'));
+  const showCover = !!page.cover_url;
+  const iconSize = page.icon_large && iconIsImage ? 125 : 78;
+  const isFullPage = page.full_page === true;
   return (
-    <PublicPageShell>
-      <article className="overflow-hidden rounded-xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(15,15,15,0.04),0_8px_28px_rgba(15,15,15,0.04)]">
-        {page.cover_url && (
-          <div className="h-44 w-full overflow-hidden bg-[#efefed] sm:h-60">
-            <img src={page.cover_url} alt="" className="h-full w-full object-cover" />
+    <PublicPageShell
+      fullWidth
+      accessKey={accessKey}
+      breadcrumb={page.breadcrumb}
+    >
+      <article className="min-h-full bg-notion-bg">
+        {showCover && (
+          <div className="h-[28vh] min-h-[160px] max-h-[280px] w-full overflow-hidden bg-[#efefed]">
+            <img
+              src={page.cover_url}
+              alt=""
+              className="h-full w-full object-cover"
+              style={{ objectPosition: `center ${page.cover_offset}%` }}
+            />
           </div>
         )}
-        <div className="px-6 py-8 sm:px-12 sm:py-12">
-          {!page.is_root && (
-            <Link
-              to={`/public/${accessKey}`}
-              className="mb-7 inline-flex items-center gap-1.5 text-sm text-notion-textSecondary no-underline transition-colors hover:text-notion-text"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              返回公开页面首页
-            </Link>
+        <div
+          className={`w-full px-6 pb-32 sm:px-12 lg:px-24 ${showCover ? '' : page.icon ? (page.icon_large ? 'pt-[125px]' : 'pt-[96px]') : 'pt-[64px]'}`}
+          style={isFullPage ? undefined : { maxWidth: '912px', marginLeft: 'auto', marginRight: 'auto' }}
+          data-full-page={isFullPage}
+        >
+          {page.icon && (
+            <div className={showCover ? `relative ml-2 ${page.icon_large ? '-mt-[72px]' : '-mt-[42px]'}` : 'ml-2'}>
+              {iconIsImage ? (
+                <img
+                  src={page.icon}
+                  alt=""
+                  className="rounded-lg"
+                  style={{
+                    width: `${iconSize}px`,
+                    height: `${iconSize}px`,
+                    objectFit: page.icon_large ? 'cover' : 'contain',
+                  }}
+                />
+              ) : (
+                <div className="text-[78px] leading-none">{page.icon}</div>
+              )}
+              <div className="h-10" />
+            </div>
           )}
-          <header className="mb-8">
-            {page.icon && (
-              iconIsImage
-                ? <img src={page.icon} alt="" className="mb-4 h-12 w-12 object-contain" />
-                : <div className="mb-3 text-5xl leading-none">{page.icon}</div>
-            )}
-            <h1 className="break-words text-3xl font-bold tracking-[-0.02em] text-notion-text sm:text-4xl">
+
+          <h1 className="break-words px-2 text-[40px] font-bold leading-[1.2] text-notion-text">
               {page.title || '未命名页面'}
-            </h1>
-          </header>
-          <PublicContentRenderer
-            content={page.content}
-            resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
-          />
+          </h1>
+
+          <div className="mt-4 px-2">
+            <PublicContentRenderer
+              content={page.content}
+              resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
+            />
+          </div>
         </div>
       </article>
-      <footer className="py-8 text-center text-xs text-notion-textSecondary">
+      <footer className="border-t border-notion-border py-8 text-center text-xs text-notion-textSecondary">
         此页面由 AKMDLibrary 独立公开分享
       </footer>
     </PublicPageShell>

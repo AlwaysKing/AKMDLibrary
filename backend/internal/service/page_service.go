@@ -564,6 +564,62 @@ func (s *PageService) GetReadOnlyByID(spaceSlug string, pageID string) (*model.P
 	return s.getByID(spaceSlug, pageID, false)
 }
 
+// GetDescendantPath returns root followed by each intermediate page up to target.
+// It only reads cached page metadata and does not mutate page files or recent access.
+func (s *PageService) GetDescendantPath(
+	spaceSlug string,
+	root *model.Page,
+	target *model.Page,
+) ([]*model.Page, error) {
+	if root == nil || target == nil {
+		return nil, errors.New("page path endpoints are required")
+	}
+	if root.ID == target.ID {
+		return []*model.Page{root}, nil
+	}
+
+	repo, err := s.getRepo(spaceSlug)
+	if err != nil {
+		return nil, err
+	}
+	pages, err := repo.ListAll()
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]*model.Page, len(pages))
+	for _, page := range pages {
+		byPath[filepath.ToSlash(page.FilePath)] = page
+	}
+
+	rootPath := filepath.ToSlash(root.FilePath)
+	targetPath := filepath.ToSlash(target.FilePath)
+	rootDir := strings.TrimSuffix(rootPath, ".md")
+	prefix := rootDir + "/"
+	if !strings.HasPrefix(targetPath, prefix) || !strings.HasSuffix(targetPath, ".md") {
+		return nil, errors.New("target page is not a descendant")
+	}
+
+	path := []*model.Page{root}
+	relativePath := strings.TrimPrefix(targetPath, prefix)
+	currentDir := rootDir
+	for _, segment := range strings.Split(relativePath, "/") {
+		if segment == "" {
+			return nil, errors.New("invalid descendant path")
+		}
+		name := strings.TrimSuffix(segment, ".md")
+		currentDir += "/" + name
+		page, ok := byPath[currentDir+".md"]
+		if !ok {
+			return nil, fmt.Errorf("page path is incomplete at %s", segment)
+		}
+		path = append(path, page)
+	}
+	if path[len(path)-1].ID != target.ID {
+		return nil, errors.New("target page path does not match page id")
+	}
+	return path, nil
+}
+
 func (s *PageService) getByID(spaceSlug string, pageID string, sideEffects bool) (*model.Page, error) {
 	start := time.Now()
 	log.Printf("[page-debug] service.GetByID waiting-page-lock slug=%s pageID=%s", spaceSlug, pageID)

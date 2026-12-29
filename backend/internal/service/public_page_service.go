@@ -225,6 +225,17 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
 	if err != nil {
 		return nil, err
 	}
+	path, err := s.pageService.GetDescendantPath(space.Slug, root, target)
+	if err != nil {
+		return nil, ErrPublicPageNotFound
+	}
+	breadcrumb := make([]model.PublicPageBreadcrumbItem, 0, len(path))
+	for _, page := range path {
+		breadcrumb = append(breadcrumb, model.PublicPageBreadcrumbItem{
+			ID:    page.ID,
+			Title: page.Title,
+		})
+	}
 	view := &model.PublicPageView{
 		Title:         target.Title,
 		Icon:          s.rewritePublicAssetURL(publicPage, space, root, target.Icon),
@@ -232,6 +243,10 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
 		Content:       content,
 		AllowSubpages: publicPage.AllowSubpages,
 		IsRoot:        target.ID == root.ID,
+		FullPage:      target.FullPage,
+		IconLarge:     target.IconLarge,
+		CoverOffset:   target.CoverOffset,
+		Breadcrumb:    breadcrumb,
 	}
 	if target.ID != root.ID {
 		view.ID = target.ID
@@ -414,7 +429,10 @@ func (s *PublicPageService) replacePublicReference(
 		if !allowed {
 			return "<public-unavailable data-kind=\"" + kind + "\"></public-unavailable>"
 		}
-		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID + "\"></public-link>"
+		title := encodePublicDirectiveValue(target.Title)
+		icon := encodePublicDirectiveValue(s.rewritePublicAssetURL(publicPage, space, root, target.Icon))
+		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID +
+			"\" data-title=\"" + title + "\" data-icon=\"" + icon + "\"></public-link>"
 	})
 }
 
@@ -548,4 +566,8 @@ func newPublicAccessKey() (string, error) {
 		return "", fmt.Errorf("failed to generate public page access key: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(random), nil
+}
+
+func encodePublicDirectiveValue(value string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(value))
 }

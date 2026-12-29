@@ -4315,3 +4315,13 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
 .public-page-editor [contenteditable="false"] {
   cursor: default;
 }
+
+/* Public pages are read-only: never show BlockNote's editor selection outline. */
+.public-page-editor .ProseMirror,
+.public-page-editor .ProseMirror-selectednode,
+.public-page-editor .ProseMirror-selectednode > *,
+.public-page-editor .ProseMirror-selectednode > .bn-block-content > *,
+.public-page-editor .bn-block-content.ProseMirror-selectednode > * {
+  outline: none !important;
+  box-shadow: none !important;
+}

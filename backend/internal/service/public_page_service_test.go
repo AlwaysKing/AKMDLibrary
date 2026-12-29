@@ -71,6 +71,10 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
 	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
 		t.Fatal(err)
 	}
+	fullPage := true
+	if _, err := pageService.UpdateMeta("docs", root.ID, &model.UpdatePageMetaRequest{FullPage: &fullPage}); err != nil {
+		t.Fatal(err)
+	}
 
 	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
 	if err != nil {
@@ -79,6 +83,9 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
 	view, err := publicService.GetContent(settings.AccessKey, "", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !view.FullPage {
+		t.Fatal("public page did not preserve full_page metadata")
 	}
 	if strings.Contains(view.Content, child.ID) || strings.Contains(view.Content, unrelated.ID) {
 		t.Fatalf("public content leaked internal page ids: %q", view.Content)
@@ -105,7 +112,7 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(view.Content, `<public-link data-kind="subpage" data-page-id="`+child.ID+`"></public-link>`) {
+	if !strings.Contains(view.Content, `<public-link data-kind="subpage" data-page-id="`+child.ID+`"`) {
 		t.Fatalf("allowed subpage was not linked: %q", view.Content)
 	}
 	if !strings.Contains(view.Content, "[子页面链接](/public/"+settings.AccessKey+"/"+child.ID+")") {
@@ -114,8 +121,14 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
 	if strings.Contains(view.Content, unrelated.ID) {
 		t.Fatalf("unrelated page leaked while subpages are allowed: %q", view.Content)
 	}
-	if _, err := publicService.GetContent(settings.AccessKey, child.ID, ""); err != nil {
+	childView, err := publicService.GetContent(settings.AccessKey, child.ID, "")
+	if err != nil {
 		t.Fatalf("allowed child was denied: %v", err)
+	}
+	if len(childView.Breadcrumb) != 2 ||
+		childView.Breadcrumb[0].Title != "公开根页面" ||
+		childView.Breadcrumb[1].Title != "子页面" {
+		t.Fatalf("unexpected child breadcrumb: %#v", childView.Breadcrumb)
 	}
 	if _, err := publicService.GetContent(settings.AccessKey, unrelated.ID, ""); !errors.Is(err, ErrPublicPageNotFound) {
 		t.Fatalf("unrelated page access error = %v, want ErrPublicPageNotFound", err)

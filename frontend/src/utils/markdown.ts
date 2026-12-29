@@ -753,6 +753,8 @@ export function markdownToBlocks(markdown: string, publicMode = false): PartialB
           props: {
             pageId: publicLinkAttrs['data-page-id'],
             kind: publicLinkAttrs['data-kind'] || 'navigation',
+            title: publicLinkAttrs['data-title'] || '',
+            icon: publicLinkAttrs['data-icon'] || '',
           },
         });
         i++;

@@ -1,0 +1,671 @@
+diff --git a/backend/internal/model/public_page.go b/backend/internal/model/public_page.go
+index d968a0a..b25ad57 100644
+--- a/backend/internal/model/public_page.go
++++ b/backend/internal/model/public_page.go
+@@ -36,13 +36,22 @@ type PublicPageInfo struct {
+ }
+ 
+ type PublicPageView struct {
+-	ID            string `json:"id,omitempty"`
+-	Title         string `json:"title"`
+-	Icon          string `json:"icon,omitempty"`
+-	CoverURL      string `json:"cover_url,omitempty"`
+-	Content       string `json:"content"`
+-	AllowSubpages bool   `json:"allow_subpages"`
+-	IsRoot        bool   `json:"is_root"`
++	ID            string                     `json:"id,omitempty"`
++	Title         string                     `json:"title"`
++	Icon          string                     `json:"icon,omitempty"`
++	CoverURL      string                     `json:"cover_url,omitempty"`
++	Content       string                     `json:"content"`
++	AllowSubpages bool                       `json:"allow_subpages"`
++	IsRoot        bool                       `json:"is_root"`
++	FullPage      bool                       `json:"full_page"`
++	IconLarge     bool                       `json:"icon_large"`
++	CoverOffset   int                        `json:"cover_offset"`
++	Breadcrumb    []PublicPageBreadcrumbItem `json:"breadcrumb"`
++}
++
++type PublicPageBreadcrumbItem struct {
++	ID    string `json:"id"`
++	Title string `json:"title"`
+ }
+ 
+ type PublicPageUnlockResponse struct {
+diff --git a/backend/internal/service/page_service.go b/backend/internal/service/page_service.go
+index d4e5c1b..b05ec43 100644
+--- a/backend/internal/service/page_service.go
++++ b/backend/internal/service/page_service.go
+@@ -564,6 +564,62 @@ func (s *PageService) GetReadOnlyByID(spaceSlug string, pageID string) (*model.P
+ 	return s.getByID(spaceSlug, pageID, false)
+ }
+ 
++// GetDescendantPath returns root followed by each intermediate page up to target.
++// It only reads cached page metadata and does not mutate page files or recent access.
++func (s *PageService) GetDescendantPath(
++	spaceSlug string,
++	root *model.Page,
++	target *model.Page,
++) ([]*model.Page, error) {
++	if root == nil || target == nil {
++		return nil, errors.New("page path endpoints are required")
++	}
++	if root.ID == target.ID {
++		return []*model.Page{root}, nil
++	}
++
++	repo, err := s.getRepo(spaceSlug)
++	if err != nil {
++		return nil, err
++	}
++	pages, err := repo.ListAll()
++	if err != nil {
++		return nil, err
++	}
++	byPath := make(map[string]*model.Page, len(pages))
++	for _, page := range pages {
++		byPath[filepath.ToSlash(page.FilePath)] = page
++	}
++
++	rootPath := filepath.ToSlash(root.FilePath)
++	targetPath := filepath.ToSlash(target.FilePath)
++	rootDir := strings.TrimSuffix(rootPath, ".md")
++	prefix := rootDir + "/"
++	if !strings.HasPrefix(targetPath, prefix) || !strings.HasSuffix(targetPath, ".md") {
++		return nil, errors.New("target page is not a descendant")
++	}
++
++	path := []*model.Page{root}
++	relativePath := strings.TrimPrefix(targetPath, prefix)
++	currentDir := rootDir
++	for _, segment := range strings.Split(relativePath, "/") {
++		if segment == "" {
++			return nil, errors.New("invalid descendant path")
++		}
++		name := strings.TrimSuffix(segment, ".md")
++		currentDir += "/" + name
++		page, ok := byPath[currentDir+".md"]
++		if !ok {
++			return nil, fmt.Errorf("page path is incomplete at %s", segment)
++		}
++		path = append(path, page)
++	}
++	if path[len(path)-1].ID != target.ID {
++		return nil, errors.New("target page path does not match page id")
++	}
++	return path, nil
++}
++
+ func (s *PageService) getByID(spaceSlug string, pageID string, sideEffects bool) (*model.Page, error) {
+ 	start := time.Now()
+ 	log.Printf("[page-debug] service.GetByID waiting-page-lock slug=%s pageID=%s", spaceSlug, pageID)
+diff --git a/backend/internal/service/public_page_service.go b/backend/internal/service/public_page_service.go
+index 44100a5..1b0cb16 100644
+--- a/backend/internal/service/public_page_service.go
++++ b/backend/internal/service/public_page_service.go
+@@ -225,6 +225,17 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	path, err := s.pageService.GetDescendantPath(space.Slug, root, target)
++	if err != nil {
++		return nil, ErrPublicPageNotFound
++	}
++	breadcrumb := make([]model.PublicPageBreadcrumbItem, 0, len(path))
++	for _, page := range path {
++		breadcrumb = append(breadcrumb, model.PublicPageBreadcrumbItem{
++			ID:    page.ID,
++			Title: page.Title,
++		})
++	}
+ 	view := &model.PublicPageView{
+ 		Title:         target.Title,
+ 		Icon:          s.rewritePublicAssetURL(publicPage, space, root, target.Icon),
+@@ -232,6 +243,10 @@ func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken str
+ 		Content:       content,
+ 		AllowSubpages: publicPage.AllowSubpages,
+ 		IsRoot:        target.ID == root.ID,
++		FullPage:      target.FullPage,
++		IconLarge:     target.IconLarge,
++		CoverOffset:   target.CoverOffset,
++		Breadcrumb:    breadcrumb,
+ 	}
+ 	if target.ID != root.ID {
+ 		view.ID = target.ID
+@@ -414,7 +429,10 @@ func (s *PublicPageService) replacePublicReference(
+ 		if !allowed {
+ 			return "<public-unavailable data-kind=\"" + kind + "\"></public-unavailable>"
+ 		}
+-		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID + "\"></public-link>"
++		title := encodePublicDirectiveValue(target.Title)
++		icon := encodePublicDirectiveValue(s.rewritePublicAssetURL(publicPage, space, root, target.Icon))
++		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID +
++			"\" data-title=\"" + title + "\" data-icon=\"" + icon + "\"></public-link>"
+ 	})
+ }
+ 
+@@ -549,3 +567,7 @@ func newPublicAccessKey() (string, error) {
+ 	}
+ 	return base64.RawURLEncoding.EncodeToString(random), nil
+ }
++
++func encodePublicDirectiveValue(value string) string {
++	return base64.RawURLEncoding.EncodeToString([]byte(value))
++}
+diff --git a/backend/internal/service/public_page_service_test.go b/backend/internal/service/public_page_service_test.go
+index f4a7b4f..edbcec4 100644
+--- a/backend/internal/service/public_page_service_test.go
++++ b/backend/internal/service/public_page_service_test.go
+@@ -71,6 +71,10 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
+ 	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
+ 		t.Fatal(err)
+ 	}
++	fullPage := true
++	if _, err := pageService.UpdateMeta("docs", root.ID, &model.UpdatePageMetaRequest{FullPage: &fullPage}); err != nil {
++		t.Fatal(err)
++	}
+ 
+ 	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
+ 	if err != nil {
+@@ -80,6 +84,9 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	if !view.FullPage {
++		t.Fatal("public page did not preserve full_page metadata")
++	}
+ 	if strings.Contains(view.Content, child.ID) || strings.Contains(view.Content, unrelated.ID) {
+ 		t.Fatalf("public content leaked internal page ids: %q", view.Content)
+ 	}
+@@ -105,7 +112,7 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if !strings.Contains(view.Content, `<public-link data-kind="subpage" data-page-id="`+child.ID+`"></public-link>`) {
++	if !strings.Contains(view.Content, `<public-link data-kind="subpage" data-page-id="`+child.ID+`"`) {
+ 		t.Fatalf("allowed subpage was not linked: %q", view.Content)
+ 	}
+ 	if !strings.Contains(view.Content, "[子页面链接](/public/"+settings.AccessKey+"/"+child.ID+")") {
+@@ -114,9 +121,15 @@ func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
+ 	if strings.Contains(view.Content, unrelated.ID) {
+ 		t.Fatalf("unrelated page leaked while subpages are allowed: %q", view.Content)
+ 	}
+-	if _, err := publicService.GetContent(settings.AccessKey, child.ID, ""); err != nil {
++	childView, err := publicService.GetContent(settings.AccessKey, child.ID, "")
++	if err != nil {
+ 		t.Fatalf("allowed child was denied: %v", err)
+ 	}
++	if len(childView.Breadcrumb) != 2 ||
++		childView.Breadcrumb[0].Title != "公开根页面" ||
++		childView.Breadcrumb[1].Title != "子页面" {
++		t.Fatalf("unexpected child breadcrumb: %#v", childView.Breadcrumb)
++	}
+ 	if _, err := publicService.GetContent(settings.AccessKey, unrelated.ID, ""); !errors.Is(err, ErrPublicPageNotFound) {
+ 		t.Fatalf("unrelated page access error = %v, want ErrPublicPageNotFound", err)
+ 	}
+diff --git a/frontend/src/api/publicPages.ts b/frontend/src/api/publicPages.ts
+index 0b4d966..74582d1 100644
+--- a/frontend/src/api/publicPages.ts
++++ b/frontend/src/api/publicPages.ts
+@@ -28,6 +28,13 @@ export interface PublicPageView {
+   content: string;
+   allow_subpages: boolean;
+   is_root: boolean;
++  full_page: boolean;
++  icon_large: boolean;
++  cover_offset: number;
++  breadcrumb: Array<{
++    id: string;
++    title: string;
++  }>;
+ }
+ 
+ export class PublicPageApiError extends Error {
+diff --git a/frontend/src/components/Editor/SubpageBlock.tsx b/frontend/src/components/Editor/SubpageBlock.tsx
+index 274e0b5..d11b270 100644
+--- a/frontend/src/components/Editor/SubpageBlock.tsx
++++ b/frontend/src/components/Editor/SubpageBlock.tsx
+@@ -7,6 +7,7 @@ import { isPendingRestore } from './blockClipboardState';
+ import { pagesApi, Page } from '../../api/pages';
+ import { removeBlocksEnhanced } from './blockHelpers';
+ import { getEditorPageContext } from './EditorPageContext';
++import SubpageRow from './SubpageRow';
+ 
+ function findPageInTree(tree: Page[], pageId: string): Page | null {
+   for (const page of tree) {
+@@ -35,10 +36,6 @@ function SubpageComponent({ block, editor }: any) {
+   // 使用 useRef 作为 StrictMode 守卫：ref 更新是同步的，StrictMode 双重执行 effect 时能正确读到
+   const creatingGuardRef = useRef(false);
+ 
+-  // Detect stack position (hooks must be before early returns)
+-  const wrapperRef = useRef<HTMLDivElement>(null);
+-  const [stackPos, setStackPos] = useState<'first' | 'middle' | 'last' | null>(null);
+-
+   // Auto-create child page when pageId is empty (inserted from slash menu)
+   useEffect(() => {
+     if (pageId || creatingGuardRef.current) return;
+@@ -120,21 +117,6 @@ function SubpageComponent({ block, editor }: any) {
+     return () => document.removeEventListener('keydown', handleKeyDown);
+   }, [block, editor, pageId]);
+ 
+-  // Check if adjacent blocks are also subpages → determine stack position
+-  useEffect(() => {
+-    if (wrapperRef.current) {
+-      const outer = wrapperRef.current.closest('.bn-block-outer');
+-      const prev = outer?.previousElementSibling;
+-      const next = outer?.nextElementSibling;
+-      const prevSub = !!prev?.querySelector('[data-content-type="subpage"]');
+-      const nextSub = !!next?.querySelector('[data-content-type="subpage"]');
+-      if (prevSub && nextSub) setStackPos('middle');
+-      else if (!prevSub && nextSub) setStackPos('first');
+-      else if (prevSub && !nextSub) setStackPos('last');
+-      else setStackPos(null);
+-    }
+-  });
+-
+   if (!pageId && creating) {
+     return (
+       <div className="py-1">
+@@ -174,30 +156,13 @@ function SubpageComponent({ block, editor }: any) {
+   };
+ 
+   return (
+-    <div className="w-full" ref={wrapperRef} data-stack-pos={stackPos || undefined} data-page-id={pageId || undefined}>
+-      <div
+-        onClick={handleClick}
+-        className="flex items-center gap-1 py-0.5 rounded hover:bg-notion-hover cursor-pointer transition-colors w-full"
+-        style={{ marginLeft: '-2px', marginRight: '-2px', paddingLeft: '2px', paddingRight: '2px' }}
+-        title="点击打开页面"
+-      >
+-        <span className="flex-shrink-0 flex items-center justify-center" style={{ width: '24px', height: '24px' }}>
+-          {page.icon ? (
+-            (page.icon.startsWith('/') || page.icon.startsWith('http')) ? (
+-              <img src={page.icon} alt="" className="w-[20px] h-[20px] object-contain" />
+-            ) : (
+-              <span className="text-[20px] leading-none" style={{ fontFamily: '"Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol"' }}>{page.icon}</span>
+-            )
+-          ) : (
+-            <svg viewBox="4.12 2.37 11.75 15.25" style={{ width: '19.8px', height: '19.8px', fill: '#91918e', overflow: 'visible', flexShrink: 0 }}>
+-              <path d="M13.3 14.25a.55.55 0 0 1-.55.55h-5.5a.55.55 0 1 1 0-1.1h5.5a.55.55 0 0 1 .55.55m-.55-1.95a.55.55 0 1 0 0-1.1h-5.5a.55.55 0 0 0 0 1.1z" />
+-              <path d="M6.25 2.375A2.125 2.125 0 0 0 4.125 4.5v11c0 1.174.951 2.125 2.125 2.125h7.5a2.125 2.125 0 0 0 2.125-2.125V8.121c0-.563-.224-1.104-.622-1.502L11.63 2.997a2.13 2.13 0 0 0-1.502-.622zM5.375 4.5c0-.483.392-.875.875-.875h3.7V6.25A2.05 2.05 0 0 0 12 8.3h2.625v7.2a.875.875 0 0 1-.875.875h-7.5a.875.875 0 0 1-.875-.875zm8.691 2.7H12a.95.95 0 0 1-.95-.95V4.184z" />
+-            </svg>
+-          )}
+-        </span>
+-        <span className="text-[16px] font-medium text-notion-text" style={{ lineHeight: 1.3, borderBottom: '1px solid rgba(55, 53, 47, 0.16)' }}>{page.title || '未命名页面'}</span>
+-      </div>
+-    </div>
++    <SubpageRow
++      icon={page.icon}
++      title={page.title}
++      pageId={pageId}
++      onClick={handleClick}
++      titleText="点击打开页面"
++    />
+   );
+ }
+ 
+diff --git a/frontend/src/components/Editor/SubpageRow.tsx b/frontend/src/components/Editor/SubpageRow.tsx
+new file mode 100644
+index 0000000..1d84920
+--- /dev/null
++++ b/frontend/src/components/Editor/SubpageRow.tsx
+@@ -0,0 +1,86 @@
++import { useEffect, useRef, useState } from 'react';
++import { Lock } from 'lucide-react';
++
++interface SubpageRowProps {
++  icon?: string;
++  title: string;
++  pageId?: string;
++  masked?: boolean;
++  onClick?: () => void;
++  titleText?: string;
++}
++
++export default function SubpageRow({
++  icon,
++  title,
++  pageId,
++  masked = false,
++  onClick,
++  titleText,
++}: SubpageRowProps) {
++  const wrapperRef = useRef<HTMLDivElement>(null);
++  const [stackPos, setStackPos] = useState<'first' | 'middle' | 'last' | null>(null);
++
++  useEffect(() => {
++    const outer = wrapperRef.current?.closest('.bn-block-outer');
++    const previous = outer?.previousElementSibling;
++    const next = outer?.nextElementSibling;
++    const previousSubpage = !!previous?.querySelector('[data-subpage-row="true"]');
++    const nextSubpage = !!next?.querySelector('[data-subpage-row="true"]');
++    if (previousSubpage && nextSubpage) setStackPos('middle');
++    else if (!previousSubpage && nextSubpage) setStackPos('first');
++    else if (previousSubpage && !nextSubpage) setStackPos('last');
++    else setStackPos(null);
++  });
++
++  const iconIsImage = !!icon && (icon.startsWith('/') || icon.startsWith('http'));
++  const rowContent = (
++    <>
++      <span className={`flex-shrink-0 flex items-center justify-center ${masked ? 'opacity-30 blur-[1px]' : ''}`} style={{ width: '24px', height: '24px' }}>
++        {icon && !masked ? (
++          iconIsImage ? (
++            <img src={icon} alt="" className="w-[20px] h-[20px] object-contain" />
++          ) : (
++            <span className="text-[20px] leading-none" style={{ fontFamily: '"Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol"' }}>{icon}</span>
++          )
++        ) : (
++          <svg viewBox="4.12 2.37 11.75 15.25" style={{ width: '19.8px', height: '19.8px', fill: '#91918e', overflow: 'visible', flexShrink: 0 }}>
++            <path d="M13.3 14.25a.55.55 0 0 1-.55.55h-5.5a.55.55 0 1 1 0-1.1h5.5a.55.55 0 0 1 .55.55m-.55-1.95a.55.55 0 1 0 0-1.1h-5.5a.55.55 0 0 0 0 1.1z" />
++            <path d="M6.25 2.375A2.125 2.125 0 0 0 4.125 4.5v11c0 1.174.951 2.125 2.125 2.125h7.5a2.125 2.125 0 0 0 2.125-2.125V8.121c0-.563-.224-1.104-.622-1.502L11.63 2.997a2.13 2.13 0 0 0-1.502-.622zM5.375 4.5c0-.483.392-.875.875-.875h3.7V6.25A2.05 2.05 0 0 0 12 8.3h2.625v7.2a.875.875 0 0 1-.875.875h-7.5a.875.875 0 0 1-.875-.875zm8.691 2.7H12a.95.95 0 0 1-.95-.95V4.184z" />
++          </svg>
++        )}
++      </span>
++      <span
++        className={`text-[16px] font-medium text-notion-text ${masked ? 'select-none opacity-25 blur-[2px]' : ''}`}
++        style={{ lineHeight: 1.3, borderBottom: masked ? 'none' : '1px solid rgba(55, 53, 47, 0.16)' }}
++      >
++        {title || '未命名页面'}
++      </span>
++      {masked && (
++        <span className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 bg-white/70 text-sm text-notion-textSecondary backdrop-blur-[1px]">
++          <Lock className="h-3.5 w-3.5" strokeWidth={1.7} />
++          此子页面未公开
++        </span>
++      )}
++    </>
++  );
++
++  return (
++    <div
++      ref={wrapperRef}
++      className="w-full"
++      data-stack-pos={stackPos || undefined}
++      data-page-id={pageId || undefined}
++      data-subpage-row="true"
++    >
++      <div
++        onClick={masked ? undefined : onClick}
++        className={`relative flex items-center gap-1 py-0.5 rounded w-full overflow-hidden ${masked ? 'select-none' : onClick ? 'hover:bg-notion-hover cursor-pointer transition-colors' : ''}`}
++        style={{ marginLeft: '-2px', marginRight: '-2px', paddingLeft: '2px', paddingRight: '2px' }}
++        title={masked ? undefined : titleText}
++      >
++        {rowContent}
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/components/PublicPage/PublicBlockSpecs.tsx b/frontend/src/components/PublicPage/PublicBlockSpecs.tsx
+index 6bea910..fadace2 100644
+--- a/frontend/src/components/PublicPage/PublicBlockSpecs.tsx
++++ b/frontend/src/components/PublicPage/PublicBlockSpecs.tsx
+@@ -1,12 +1,38 @@
+ import { createReactBlockSpec } from '@blocknote/react';
+ import { FileText, Lock, ShieldAlert } from 'lucide-react';
+-import { Link, useParams } from 'react-router-dom';
++import { Link, useNavigate, useParams } from 'react-router-dom';
++import SubpageRow from '../Editor/SubpageRow';
++
++function decodePublicProp(value: string): string {
++  if (!value) return '';
++  try {
++    const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
++    const binary = window.atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='));
++    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
++    return new TextDecoder().decode(bytes);
++  } catch {
++    return '';
++  }
++}
+ 
+ function PublicLinkComponent({ block }: any) {
+   const { accessKey } = useParams<{ accessKey: string }>();
++  const navigate = useNavigate();
+   const pageId = block.props.pageId || '';
+   if (!accessKey || !pageId) return null;
+ 
++  if (block.props.kind === 'subpage') {
++    return (
++      <SubpageRow
++        icon={decodePublicProp(block.props.icon)}
++        title={decodePublicProp(block.props.title) || '未命名页面'}
++        pageId={pageId}
++        onClick={() => navigate(`/public/${accessKey}/${encodeURIComponent(pageId)}`)}
++        titleText="点击打开页面"
++      />
++    );
++  }
++
+   return (
+     <div className="py-1">
+       <Link
+@@ -32,6 +58,10 @@ function PublicUnavailableComponent({ block }: any) {
+   const label = UNAVAILABLE_LABELS[block.props.kind] || UNAVAILABLE_LABELS.content;
+   const Icon = block.props.kind === 'content' ? ShieldAlert : Lock;
+ 
++  if (block.props.kind === 'subpage') {
++    return <SubpageRow title="子页面" masked />;
++  }
++
+   return (
+     <div className="my-1 flex select-none items-center gap-2 rounded-md border border-dashed border-notion-border bg-notion-sidebarBg px-3 py-2 text-sm text-notion-textSecondary">
+       <Icon className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+@@ -46,6 +76,8 @@ export const PublicLinkBlockSpec = createReactBlockSpec(
+     propSchema: {
+       pageId: { default: '' },
+       kind: { default: 'navigation' },
++      title: { default: '' },
++      icon: { default: '' },
+     },
+     content: 'none',
+   },
+diff --git a/frontend/src/pages/PublicPagePage.tsx b/frontend/src/pages/PublicPagePage.tsx
+index 717f98e..ffb571d 100644
+--- a/frontend/src/pages/PublicPagePage.tsx
++++ b/frontend/src/pages/PublicPagePage.tsx
+@@ -1,7 +1,6 @@
+ import { FormEvent, useCallback, useEffect, useState } from 'react';
+ import { Link, useParams } from 'react-router-dom';
+ import {
+-  ArrowLeft,
+   FileText,
+   Globe2,
+   Loader2,
+@@ -17,16 +16,65 @@ import {
+ } from '../api/publicPages';
+ import PublicContentRenderer from '../components/PublicPage/PublicContentRenderer';
+ 
+-function PublicPageShell({ children }: { children: React.ReactNode }) {
++function PublicPageShell({
++  children,
++  fullWidth = false,
++  accessKey,
++  breadcrumb = [],
++}: {
++  children: React.ReactNode;
++  fullWidth?: boolean;
++  accessKey?: string;
++  breadcrumb?: PublicPageView['breadcrumb'];
++}) {
++  const hasBreadcrumb = !!accessKey && breadcrumb.length > 0;
++  const publicPath = (pageId: string, index: number) => (
++    index === 0
++      ? `/public/${accessKey}`
++      : `/public/${accessKey}/${encodeURIComponent(pageId)}`
++  );
++
+   return (
+-    <div className="h-full overflow-y-auto bg-[#f7f7f5] text-[#37352f]">
+-      <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur">
+-        <div className="mx-auto flex h-12 max-w-5xl items-center gap-2 px-5 text-sm font-medium text-notion-text">
+-          <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
+-          <span>AKMDLibrary 公开页面</span>
++    <div className="h-full overflow-y-auto bg-notion-bg text-notion-text">
++      <header className="sticky top-0 z-20 h-11 border-b border-notion-border bg-notion-bg/95 backdrop-blur">
++        <div className="flex h-full items-center gap-2 px-4 text-sm text-notion-textSecondary">
++          {hasBreadcrumb ? (
++            <>
++              <nav aria-label="公开页面路径" className="flex min-w-0 items-center gap-1">
++                <span className="flex shrink-0 items-center gap-1.5 px-1.5 py-0.5 text-notion-textSecondary">
++                  <Globe2 className="h-4 w-4" strokeWidth={1.8} />
++                  AKMDLibrary
++                </span>
++                {breadcrumb.map((item, index) => (
++                  <span key={item.id} className="flex min-w-0 items-center gap-1">
++                    <span className="shrink-0 text-notion-border" aria-hidden="true">/</span>
++                    {index === breadcrumb.length - 1 ? (
++                      <span className="max-w-[240px] truncate px-1 text-notion-text" aria-current="page">
++                        {item.title || '未命名页面'}
++                      </span>
++                    ) : (
++                      <Link
++                        to={publicPath(item.id, index)}
++                        className="max-w-[180px] truncate rounded px-1.5 py-0.5 text-notion-textSecondary no-underline transition-colors hover:bg-notion-hover hover:text-notion-text"
++                      >
++                        {item.title || '未命名页面'}
++                      </Link>
++                    )}
++                  </span>
++                ))}
++              </nav>
++            </>
++          ) : (
++            <>
++              <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
++              <span>AKMDLibrary</span>
++              <span className="text-notion-border">/</span>
++              <span>公开页面</span>
++            </>
++          )}
+         </div>
+       </header>
+-      <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
++      <main className={fullWidth ? 'w-full' : 'mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14'}>
+         {children}
+       </main>
+     </div>
+@@ -228,41 +276,64 @@ export default function PublicPagePage() {
+   }
+ 
+   const iconIsImage = !!page.icon && (page.icon.startsWith('/') || page.icon.startsWith('http'));
++  const showCover = !!page.cover_url;
++  const iconSize = page.icon_large && iconIsImage ? 125 : 78;
++  const isFullPage = page.full_page === true;
+   return (
+-    <PublicPageShell>
+-      <article className="overflow-hidden rounded-xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(15,15,15,0.04),0_8px_28px_rgba(15,15,15,0.04)]">
+-        {page.cover_url && (
+-          <div className="h-44 w-full overflow-hidden bg-[#efefed] sm:h-60">
+-            <img src={page.cover_url} alt="" className="h-full w-full object-cover" />
++    <PublicPageShell
++      fullWidth
++      accessKey={accessKey}
++      breadcrumb={page.breadcrumb}
++    >
++      <article className="min-h-full bg-notion-bg">
++        {showCover && (
++          <div className="h-[28vh] min-h-[160px] max-h-[280px] w-full overflow-hidden bg-[#efefed]">
++            <img
++              src={page.cover_url}
++              alt=""
++              className="h-full w-full object-cover"
++              style={{ objectPosition: `center ${page.cover_offset}%` }}
++            />
+           </div>
+         )}
+-        <div className="px-6 py-8 sm:px-12 sm:py-12">
+-          {!page.is_root && (
+-            <Link
+-              to={`/public/${accessKey}`}
+-              className="mb-7 inline-flex items-center gap-1.5 text-sm text-notion-textSecondary no-underline transition-colors hover:text-notion-text"
+-            >
+-              <ArrowLeft className="h-3.5 w-3.5" />
+-              返回公开页面首页
+-            </Link>
++        <div
++          className={`w-full px-6 pb-32 sm:px-12 lg:px-24 ${showCover ? '' : page.icon ? (page.icon_large ? 'pt-[125px]' : 'pt-[96px]') : 'pt-[64px]'}`}
++          style={isFullPage ? undefined : { maxWidth: '912px', marginLeft: 'auto', marginRight: 'auto' }}
++          data-full-page={isFullPage}
++        >
++          {page.icon && (
++            <div className={showCover ? `relative ml-2 ${page.icon_large ? '-mt-[72px]' : '-mt-[42px]'}` : 'ml-2'}>
++              {iconIsImage ? (
++                <img
++                  src={page.icon}
++                  alt=""
++                  className="rounded-lg"
++                  style={{
++                    width: `${iconSize}px`,
++                    height: `${iconSize}px`,
++                    objectFit: page.icon_large ? 'cover' : 'contain',
++                  }}
++                />
++              ) : (
++                <div className="text-[78px] leading-none">{page.icon}</div>
++              )}
++              <div className="h-10" />
++            </div>
+           )}
+-          <header className="mb-8">
+-            {page.icon && (
+-              iconIsImage
+-                ? <img src={page.icon} alt="" className="mb-4 h-12 w-12 object-contain" />
+-                : <div className="mb-3 text-5xl leading-none">{page.icon}</div>
+-            )}
+-            <h1 className="break-words text-3xl font-bold tracking-[-0.02em] text-notion-text sm:text-4xl">
++
++          <h1 className="break-words px-2 text-[40px] font-bold leading-[1.2] text-notion-text">
+               {page.title || '未命名页面'}
+-            </h1>
+-          </header>
+-          <PublicContentRenderer
+-            content={page.content}
+-            resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
+-          />
++          </h1>
++
++          <div className="mt-4 px-2">
++            <PublicContentRenderer
++              content={page.content}
++              resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
++            />
++          </div>
+         </div>
+       </article>
+-      <footer className="py-8 text-center text-xs text-notion-textSecondary">
++      <footer className="border-t border-notion-border py-8 text-center text-xs text-notion-textSecondary">
+         此页面由 AKMDLibrary 独立公开分享
+       </footer>
+     </PublicPageShell>
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index 8c9ee18..7541545 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -4315,3 +4315,13 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
+ .public-page-editor [contenteditable="false"] {
+   cursor: default;
+ }
++
++/* Public pages are read-only: never show BlockNote's editor selection outline. */
++.public-page-editor .ProseMirror,
++.public-page-editor .ProseMirror-selectednode,
++.public-page-editor .ProseMirror-selectednode > *,
++.public-page-editor .ProseMirror-selectednode > .bn-block-content > *,
++.public-page-editor .bn-block-content.ProseMirror-selectednode > * {
++  outline: none !important;
++  box-shadow: none !important;
++}
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index ebeba2f..3e6bdd4 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -753,6 +753,8 @@ export function markdownToBlocks(markdown: string, publicMode = false): PartialB
+           props: {
+             pageId: publicLinkAttrs['data-page-id'],
+             kind: publicLinkAttrs['data-kind'] || 'navigation',
++            title: publicLinkAttrs['data-title'] || '',
++            icon: publicLinkAttrs['data-icon'] || '',
+           },
+         });
+         i++;

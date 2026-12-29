@@ -1,0 +1,13 @@
+M  backend/internal/model/public_page.go
+M  backend/internal/service/page_service.go
+M  backend/internal/service/public_page_service.go
+M  backend/internal/service/public_page_service_test.go
+M  frontend/src/api/publicPages.ts
+M  frontend/src/components/Editor/SubpageBlock.tsx
+A  frontend/src/components/Editor/SubpageRow.tsx
+M  frontend/src/components/PublicPage/PublicBlockSpecs.tsx
+M  frontend/src/pages/PublicPagePage.tsx
+M  frontend/src/styles/globals.css
+M  frontend/src/utils/markdown.ts
+?? .patches/pre-commit-public-page-style-20261229-224145-status.txt
+?? .patches/pre-commit-public-page-style-20261229-224145.patch

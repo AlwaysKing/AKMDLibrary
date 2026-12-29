@@ -36,13 +36,22 @@ type PublicPageInfo struct {
 }
 
 type PublicPageView struct {
-	ID            string `json:"id,omitempty"`
-	Title         string `json:"title"`
-	Icon          string `json:"icon,omitempty"`
-	CoverURL      string `json:"cover_url,omitempty"`
-	Content       string `json:"content"`
-	AllowSubpages bool   `json:"allow_subpages"`
-	IsRoot        bool   `json:"is_root"`
+	ID            string                     `json:"id,omitempty"`
+	Title         string                     `json:"title"`
+	Icon          string                     `json:"icon,omitempty"`
+	CoverURL      string                     `json:"cover_url,omitempty"`
+	Content       string                     `json:"content"`
+	AllowSubpages bool                       `json:"allow_subpages"`
+	IsRoot        bool                       `json:"is_root"`
+	FullPage      bool                       `json:"full_page"`
+	IconLarge     bool                       `json:"icon_large"`
+	CoverOffset   int                        `json:"cover_offset"`
+	Breadcrumb    []PublicPageBreadcrumbItem `json:"breadcrumb"`
+}
+
+type PublicPageBreadcrumbItem struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
 }
 
 type PublicPageUnlockResponse struct {
