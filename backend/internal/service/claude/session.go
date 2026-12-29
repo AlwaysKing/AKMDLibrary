@@ -98,30 +98,20 @@ func (s *Session) Start(ctx context.Context) error {
 	s.cancel = cancel
 	claudePath := "claude"
 
-	args := []string{
-		"--print",
-		"--verbose",
-		"--output-format", "stream-json",
-		"--input-format", "stream-json",
-		"--permission-prompt-tool", "stdio",
-	}
-	// 把 sessionID 同时作为 claude 的 session_id（日志关联方便；不影响持久化策略）
-	if s.sessionID != "" {
-		args = append(args, "--session-id", s.sessionID)
-	}
-	if s.sysPrompt != "" {
-		args = append(args, "--append-system-prompt", s.sysPrompt)
-	}
+	args := claudeProcessArgs(
+		s.sessionID,
+		s.sysPrompt,
+		s.attachDir,
+		builtinClaudeInstructionsPath(),
+		s.userWrite,
+	)
 
 	cmd := exec.CommandContext(ctx, claudePath, args...)
 	cmd.Dir = s.spaceDir
 
-	// 环境：继承父进程 + envOverrides
-	env := append([]string{}, cmd.Environ()...)
-	for k, v := range s.envOverrides {
-		env = append(env, fmt.Sprintf("%s=%s", k, v))
-	}
-	cmd.Env = env
+	// Never inherit the server environment: it contains database paths, JWT
+	// secrets and deployment credentials that Claude has no reason to read.
+	cmd.Env = claudeProcessEnv(s.attachDir, s.envOverrides)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -159,6 +149,84 @@ func (s *Session) Start(ctx context.Context) error {
 		s.wg.Wait()
 	}()
 	return nil
+}
+
+func claudeProcessArgs(sessionID, systemPrompt, attachDir, instructionFile string, userCanWrite bool) []string {
+	tools := "Read,Glob,Grep,TodoWrite"
+	if userCanWrite {
+		tools += ",Write,Edit,MultiEdit"
+	}
+	args := []string{
+		"--print",
+		"--verbose",
+		"--output-format", "stream-json",
+		"--input-format", "stream-json",
+		"--permission-prompt-tool", "stdio",
+		"--permission-mode", "manual",
+		"--restricted",
+		"--safe-mode",
+		"--strict-mcp-config",
+		"--tools", tools,
+	}
+	// 把 sessionID 同时作为 claude 的 session_id（日志关联方便；不影响持久化策略）
+	if sessionID != "" {
+		args = append(args, "--session-id", sessionID)
+	}
+	if systemPrompt != "" {
+		args = append(args, "--append-system-prompt", systemPrompt)
+	}
+	if attachDir != "" {
+		args = append(args, "--add-dir", attachDir)
+	}
+	if instructionFile != "" {
+		args = append(args, "--append-system-prompt-file", instructionFile)
+	}
+	return args
+}
+
+func builtinClaudeInstructionsPath() string {
+	if path := strings.TrimSpace(os.Getenv("AKMDL_CLAUDE_INSTRUCTIONS")); path != "" {
+		return path
+	}
+	const defaultPath = "/app/CLAUDE.md"
+	if info, err := os.Stat(defaultPath); err == nil && !info.IsDir() {
+		return defaultPath
+	}
+	return ""
+}
+
+var allowedClaudeEnvOverrides = map[string]struct{}{
+	"ANTHROPIC_API_KEY":       {},
+	"ANTHROPIC_AUTH_TOKEN":    {},
+	"ANTHROPIC_BASE_URL":      {},
+	"ANTHROPIC_MODEL":         {},
+	"CLAUDE_CODE_OAUTH_TOKEN": {},
+	"HTTPS_PROXY":             {},
+	"HTTP_PROXY":              {},
+	"NO_PROXY":                {},
+}
+
+func claudeProcessEnv(sessionDir string, overrides map[string]string) []string {
+	values := map[string]string{
+		"HOME":   sessionDir,
+		"LANG":   "C.UTF-8",
+		"LC_ALL": "C.UTF-8",
+		"PATH":   "/usr/local/bin:/usr/bin:/bin",
+		"TEMP":   sessionDir,
+		"TMP":    sessionDir,
+		"TMPDIR": sessionDir,
+	}
+	for key, value := range overrides {
+		if _, ok := allowedClaudeEnvOverrides[key]; ok {
+			values[key] = value
+		}
+	}
+
+	env := make([]string, 0, len(values))
+	for key, value := range values {
+		env = append(env, key+"="+value)
+	}
+	return env
 }
 
 // sessionLogWriter 把 claude stderr 同步转发到日志和前端。

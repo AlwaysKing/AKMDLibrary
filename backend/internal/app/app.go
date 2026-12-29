@@ -102,9 +102,11 @@ func New(cfg Config) (*App, error) {
 	siteSettingRepo := repository.NewSiteSettingRepository(db)
 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
 	toggleStateRepo := repository.NewToggleStateRepository(db)
+	sessionRepo := repository.NewSessionRepository(db)
 
 	// Initialize services
-	authService := service.NewAuthService(userRepo, cfg.JWTSecret)
+	authService := service.NewAuthService(userRepo, sessionRepo, cfg.JWTSecret)
+	loginLimiter := service.NewLoginLimiter()
 	userService := service.NewUserService(userRepo, authService)
 	gitService := service.NewGitService(docsDir)
 	gitService.SetCredentialStore(service.NewCredentialStore(filepath.Join(dataDir, "git_credentials")))
@@ -157,12 +159,12 @@ func New(cfg Config) (*App, error) {
 	}
 
 	// Initialize handlers
-	authHandler := handler.NewAuthHandler(authService)
+	authHandler := handler.NewAuthHandler(authService, loginLimiter)
 	desktopHandler := handler.NewDesktopHandler(authService)
 	userHandler := handler.NewUserHandler(userService)
 	spaceHandler := handler.NewSpaceHandler(spaceService, authService, cfg.DesktopMode)
 	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService)
-	uploadHandler := handler.NewUploadHandler(assetService, uploadDir, iconDir, coverDir)
+	uploadHandler := handler.NewUploadHandler(assetService, spaceService, uploadDir, iconDir, coverDir)
 	prefHandler := handler.NewPreferenceHandler(prefService)
 	personalHandler := handler.NewPersonalHandler(personalService)
 	siteSettingHandler := handler.NewSiteSettingHandler(siteSettingService, siteDir)
@@ -177,13 +179,14 @@ func New(cfg Config) (*App, error) {
 	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
 
 	// Initialize middleware
-	authMiddleware := middleware.NewAuthMiddleware(authService)
+	authMiddleware := middleware.NewAuthMiddleware(authService, spaceService)
 	featureFlagMiddleware := middleware.NewFeatureFlagMiddleware(spaceService)
 
 	// Router
 	r := chi.NewRouter()
 	r.Use(chimw.Logger)
 	r.Use(chimw.Recoverer)
+	r.Use(middleware.SecurityHeaders)
 	r.Use(pageDebugRequestLogger)
 	r.Use(middleware.ErrorLogging)
 	r.Use(cors.Handler(cors.Options{
@@ -244,60 +247,78 @@ func New(cfg Config) (*App, error) {
 
 		// Spaces
 		r.Get("/api/spaces", spaceHandler.List)
-		r.Get("/api/spaces/{slug}", spaceHandler.Get)
-		r.Post("/api/spaces", spaceHandler.Create)
-		r.Put("/api/spaces/{slug}", spaceHandler.Update)
-		r.Delete("/api/spaces/{slug}", spaceHandler.Delete)
-		r.Post("/api/spaces/{slug}/refresh", spaceHandler.Refresh)
-		r.Put("/api/spaces/{slug}/feature-flags", spaceHandler.UpdateFeatureFlags)
+		r.With(authMiddleware.RequireSpaceReadAccess).Get("/api/spaces/{slug}", spaceHandler.Get)
 
 		// Space members
-		r.Get("/api/spaces/{slug}/members", spaceHandler.ListMembers)
-		r.Post("/api/spaces/{slug}/members", spaceHandler.AddMember)
-		r.Put("/api/spaces/{slug}/members/{id}", spaceHandler.UpdateMember)
-		r.Delete("/api/spaces/{slug}/members/{id}", spaceHandler.RemoveMember)
+		r.With(authMiddleware.RequireSpaceReadAccess).Get("/api/spaces/{slug}/members", spaceHandler.ListMembers)
+
+		// Space administration is restricted to global administrators.
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireAdmin)
+			r.Post("/api/spaces", spaceHandler.Create)
+			r.Put("/api/spaces/{slug}", spaceHandler.Update)
+			r.Delete("/api/spaces/{slug}", spaceHandler.Delete)
+			r.Post("/api/spaces/{slug}/refresh", spaceHandler.Refresh)
+			r.Put("/api/spaces/{slug}/feature-flags", spaceHandler.UpdateFeatureFlags)
+			r.Post("/api/spaces/{slug}/members", spaceHandler.AddMember)
+			r.Put("/api/spaces/{slug}/members/{id}", spaceHandler.UpdateMember)
+			r.Delete("/api/spaces/{slug}/members/{id}", spaceHandler.RemoveMember)
+		})
 
 		// Pages
 		r.Get("/api/spaces/{slug}/pages", pageHandler.GetTree)
 		r.Get("/api/spaces/{slug}/pages/starred", pageHandler.ListStarred)
 		r.Get("/api/spaces/{slug}/pages/recent", pageHandler.ListRecent)
 		r.Get("/api/spaces/{slug}/pages/{id}", pageHandler.GetByID)
-		r.Post("/api/spaces/{slug}/pages", pageHandler.Create)
-		r.Put("/api/spaces/{slug}/pages/{id}", pageHandler.Update)
-		r.Put("/api/spaces/{slug}/pages/{id}/meta", pageHandler.UpdateMeta)
-		r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
-		r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
-		r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
 		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
 		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
-		r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
+
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireSpaceEditAccess)
+			r.Post("/api/spaces/{slug}/pages", pageHandler.Create)
+			r.Put("/api/spaces/{slug}/pages/{id}", pageHandler.Update)
+			r.Put("/api/spaces/{slug}/pages/{id}/meta", pageHandler.UpdateMeta)
+			r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
+			r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
+			r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
+			r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
+		})
 
 		// Synced blocks
 		r.Get("/api/spaces/{slug}/synced-block", syncedBlockHandler.Get)
-		r.Put("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Update)
-		r.Post("/api/spaces/{slug}/synced-block/wrap-source", syncedBlockHandler.WrapSource)
-		r.Delete("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Delete)
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireSpaceEditAccess)
+			r.Put("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Update)
+			r.Post("/api/spaces/{slug}/synced-block/wrap-source", syncedBlockHandler.WrapSource)
+			r.Delete("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Delete)
+		})
 
 		// Trash
 		r.Get("/api/spaces/{slug}/trash", pageHandler.ListTrash)
-		r.Post("/api/spaces/{slug}/trash/restore", pageHandler.RestoreFromTrash)
-		r.Post("/api/spaces/{slug}/trash/delete", pageHandler.PermanentDelete)
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireSpaceEditAccess)
+			r.Post("/api/spaces/{slug}/trash/restore", pageHandler.RestoreFromTrash)
+			r.Post("/api/spaces/{slug}/trash/delete", pageHandler.PermanentDelete)
+		})
 
 		// Git (per-space; UI hides these when space isn't a git repo).
 		// RequireGitFeature returns 403 when feature_flags.git is off.
 		r.Group(func(r chi.Router) {
 			r.Use(featureFlagMiddleware.RequireGitFeature)
 			r.Get("/api/spaces/{slug}/git/state", gitHandler.State)
-			r.Post("/api/spaces/{slug}/git/commit", gitHandler.Commit)
-			r.Post("/api/spaces/{slug}/git/restore", gitHandler.Restore)
-			r.Post("/api/spaces/{slug}/git/push", gitHandler.Push)
-			r.Post("/api/spaces/{slug}/git/pull", gitHandler.Pull)
 			r.Get("/api/spaces/{slug}/git/config", gitHandler.GetConfig)
-			r.Put("/api/spaces/{slug}/git/config", gitHandler.SetConfig)
 			r.Get("/api/spaces/{slug}/git/credentials", gitHandler.GetCredential)
-			r.Put("/api/spaces/{slug}/git/credentials", gitHandler.SetCredential)
-			r.Delete("/api/spaces/{slug}/git/credentials", gitHandler.DeleteCredential)
+			r.Group(func(r chi.Router) {
+				r.Use(authMiddleware.RequireSpaceEditAccess)
+				r.Post("/api/spaces/{slug}/git/commit", gitHandler.Commit)
+				r.Post("/api/spaces/{slug}/git/restore", gitHandler.Restore)
+				r.Post("/api/spaces/{slug}/git/push", gitHandler.Push)
+				r.Post("/api/spaces/{slug}/git/pull", gitHandler.Pull)
+				r.Put("/api/spaces/{slug}/git/config", gitHandler.SetConfig)
+				r.Put("/api/spaces/{slug}/git/credentials", gitHandler.SetCredential)
+				r.Delete("/api/spaces/{slug}/git/credentials", gitHandler.DeleteCredential)
+			})
 		})
 
 		// Search (per-space, streamed as NDJSON)
@@ -306,12 +327,15 @@ func New(cfg Config) (*App, error) {
 		// Files (per-space shared file pool under <space>/_files/)
 		r.Get("/api/spaces/{slug}/files", filesHandler.List)
 		r.Get("/api/spaces/{slug}/files/content", filesHandler.GetContent)
-		r.Put("/api/spaces/{slug}/files/content", filesHandler.PutContent)
 		r.Get("/api/spaces/{slug}/files/download", filesHandler.Download)
 		r.Get("/api/spaces/{slug}/files/check", filesHandler.CheckName)
-		r.Post("/api/spaces/{slug}/files/upload", filesHandler.Upload)
-		r.Put("/api/spaces/{slug}/files/rename", filesHandler.Rename)
-		r.Delete("/api/spaces/{slug}/files", filesHandler.Delete)
+		r.Group(func(r chi.Router) {
+			r.Use(authMiddleware.RequireSpaceEditAccess)
+			r.Put("/api/spaces/{slug}/files/content", filesHandler.PutContent)
+			r.Post("/api/spaces/{slug}/files/upload", filesHandler.Upload)
+			r.Put("/api/spaces/{slug}/files/rename", filesHandler.Rename)
+			r.Delete("/api/spaces/{slug}/files", filesHandler.Delete)
+		})
 
 		// Databases (per-space file-backed data sources under <space>/_database/)
 		r.Get("/api/spaces/{slug}/databases", databaseHandler.List)
@@ -380,14 +404,14 @@ func New(cfg Config) (*App, error) {
 		r.Put("/api/covers/rename", uploadHandler.RenameCover)
 	})
 
-	// Public upload files
-	r.Get("/api/upload/{filename}", uploadHandler.ServeUpload)
+	// User-owned files carry no application cookies on an isolated domain, so
+	// same-origin serving uses a dedicated HttpOnly asset cookie and a strict
+	// inline/download policy.
+	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/upload/*", uploadHandler.ServeUpload)
 
-	// Public icon library files
-	r.Get("/api/icons/*", uploadHandler.ServeIcon)
+	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/icons/*", uploadHandler.ServeIcon)
 
-	// Public cover library files
-	r.Get("/api/covers/*", uploadHandler.ServeCover)
+	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/covers/*", uploadHandler.ServeCover)
 
 	// Public site assets (favicon, logo)
 	// IMPORTANT: literal PWA-icon paths must be registered before `{filename}`
@@ -400,8 +424,9 @@ func New(cfg Config) (*App, error) {
 	// Public PWA manifest (dynamic — reflects current site name + favicon)
 	r.Get("/api/manifest.webmanifest", siteSettingHandler.ServeManifest)
 
-	// Public page assets (cover images, etc.) — no auth needed for CSS background-image
-	r.Get("/api/spaces/{slug}/pages/{id}/assets/*", pageHandler.ServeAsset)
+	// Private page assets use a scoped HttpOnly cookie because browser media
+	// requests (img/src, CSS backgrounds) cannot attach an Authorization header.
+	r.With(authMiddleware.RequireSpaceAssetAccess).Get("/api/spaces/{slug}/pages/{id}/assets/*", pageHandler.ServeAsset)
 
 	// Serve frontend static files + SPA fallback.
 	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {

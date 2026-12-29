@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,18 +13,21 @@ import (
 
 	"github.com/alwaysking/akmdlibrary/internal/middleware"
 	"github.com/alwaysking/akmdlibrary/internal/service"
+	"github.com/alwaysking/akmdlibrary/pkg/uuidutil"
 )
 
 type UploadHandler struct {
 	assetService *service.AssetService
+	spaceService *service.SpaceService
 	uploadDir    string
 	iconDir      string
 	coverDir     string
 }
 
-func NewUploadHandler(assetService *service.AssetService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
+func NewUploadHandler(assetService *service.AssetService, spaceService *service.SpaceService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
 	return &UploadHandler{
 		assetService: assetService,
+		spaceService: spaceService,
 		uploadDir:    uploadDir,
 		iconDir:      iconDir,
 		coverDir:     coverDir,
@@ -44,6 +48,8 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	userID := middleware.GetUserID(r)
+	filename := sanitizeDownloadFilename(header.Filename)
 
 	// Get page ID if provided
 	pageID := r.FormValue("page_id")
@@ -55,8 +61,11 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 
 	var filePath string
 	if pageID != "" && slug != "" {
+		if !h.checkSpaceWriteAccess(w, r, slug) {
+			return
+		}
 		// Upload to page's _assets directory
-		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, header.Filename, file)
+		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, filename, file)
 		if uploadErr != nil {
 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
 			return
@@ -64,24 +73,31 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		// Return the full serving URL so the frontend can use it directly
 		filePath = fmt.Sprintf("/api/spaces/%s/pages/%s/assets/%s", slug, pageID, relativePath)
 	} else {
-		// Upload to system upload directory
-		filePath = fmt.Sprintf("/api/upload/%s", header.Filename)
-		uploadPath := filepath.Join(h.uploadDir, header.Filename)
+		// A random storage key prevents one user's upload from overwriting
+		// another user's file while preserving the original filename for display.
+		uploadID := uuidutil.NewPageID()
+		filePath = fmt.Sprintf(
+			"/api/upload/%d/%s/%s",
+			userID,
+			uploadID,
+			url.PathEscape(filename),
+		)
+		uploadPath := filepath.Join(h.uploadDir, strconv.Itoa(userID), uploadID, filename)
 		if err := saveUploadedFile(file, uploadPath); err != nil {
 			http.Error(w, "Failed to save file", http.StatusInternalServerError)
 			return
 		}
 	}
 
-	userID := middleware.GetUserID(r)
-	ext := filepath.Ext(header.Filename)
+	ext := filepath.Ext(filename)
 
 	// Add to icon library if requested
 	if r.FormValue("add_to_library") == "true" {
 		iconName := r.FormValue("icon_name")
 		if iconName == "" {
-			iconName = strings.TrimSuffix(header.Filename, ext)
+			iconName = strings.TrimSuffix(filename, ext)
 		}
+		iconName = sanitizeDownloadFilename(iconName)
 
 		userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
 		iconPath := filepath.Join(userDir, iconName+ext)
@@ -99,8 +115,9 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	if r.FormValue("add_to_cover_library") == "true" {
 		coverName := r.FormValue("cover_name")
 		if coverName == "" {
-			coverName = strings.TrimSuffix(header.Filename, ext)
+			coverName = strings.TrimSuffix(filename, ext)
 		}
+		coverName = sanitizeDownloadFilename(coverName)
 
 		userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
 		coverPath := filepath.Join(userDir, coverName+ext)
@@ -140,20 +157,23 @@ func saveUploadedFile(source io.Reader, targetPath string) error {
 }
 
 func (h *UploadHandler) ServeUpload(w http.ResponseWriter, r *http.Request) {
-	filename := r.URL.Path[len("/api/upload/"):]
-	if filename == "" {
-		http.Error(w, "Filename required", http.StatusBadRequest)
+	relative := strings.TrimPrefix(r.URL.Path, "/api/upload/")
+	parts := strings.Split(relative, "/")
+	var filePath string
+	switch {
+	case len(parts) == 1 && validAssetFilename(parts[0]):
+		// Legacy pre-isolation uploads remain downloadable.
+		filePath = filepath.Join(h.uploadDir, parts[0])
+	case len(parts) == 3 &&
+		validNumericPathSegment(parts[0]) &&
+		validUploadStorageID(parts[1]) &&
+		validAssetFilename(parts[2]):
+		filePath = filepath.Join(h.uploadDir, parts[0], parts[1], parts[2])
+	default:
+		http.NotFound(w, r)
 		return
 	}
-
-	// Security check
-	if strings.Contains(filename, "..") || strings.Contains(filename, "/") {
-		http.Error(w, "Invalid filename", http.StatusBadRequest)
-		return
-	}
-
-	filePath := filepath.Join(h.uploadDir, filename)
-	http.ServeFile(w, r, filePath)
+	serveUserFile(w, r, filePath, userFilesInlineImages)
 }
 
 // ==================== Icon Library ====================
@@ -236,6 +256,9 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing required fields", http.StatusBadRequest)
 		return
 	}
+	if !h.checkSpaceWriteAccess(w, r, req.SpaceSlug) {
+		return
+	}
 
 	// Open the icon file from library
 	iconPath := filepath.Join(h.iconDir, strconv.Itoa(userID), req.IconName)
@@ -278,8 +301,17 @@ func (h *UploadHandler) ServeIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validNumericPathSegment(parts[0]) || !validAssetFilename(parts[1]) {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+	ownerID, _ := strconv.Atoi(parts[0])
+	if middleware.GetUserID(r) != ownerID {
+		http.Error(w, "Access denied", http.StatusForbidden)
+		return
+	}
 	filePath := filepath.Join(h.iconDir, parts[0], parts[1])
-	http.ServeFile(w, r, filePath)
+	serveUserFile(w, r, filePath, userFilesInlineImages)
 }
 
 // ==================== Cover Library ====================
@@ -361,6 +393,9 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing required fields", http.StatusBadRequest)
 		return
 	}
+	if !h.checkSpaceWriteAccess(w, r, req.SpaceSlug) {
+		return
+	}
 
 	// Open the cover file from library
 	coverPath := filepath.Join(h.coverDir, strconv.Itoa(userID), req.CoverName)
@@ -380,6 +415,25 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"path": assetPath})
+}
+
+func (h *UploadHandler) checkSpaceWriteAccess(w http.ResponseWriter, r *http.Request, slug string) bool {
+	userID := middleware.GetUserID(r)
+	space, err := h.spaceService.GetBySlug(slug)
+	if err != nil {
+		http.Error(w, "Space not found", http.StatusNotFound)
+		return false
+	}
+	role, ok := h.spaceService.MemberRole(space.ID, userID)
+	if !ok {
+		http.Error(w, "Access denied", http.StatusForbidden)
+		return false
+	}
+	if role != "editor" && role != "admin" {
+		http.Error(w, "Read only", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // ServeCover serves a cover from the cover library (path: /api/covers/{userId}/{filename})
@@ -403,8 +457,48 @@ func (h *UploadHandler) ServeCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validNumericPathSegment(parts[0]) || !validAssetFilename(parts[1]) {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+	ownerID, _ := strconv.Atoi(parts[0])
+	if middleware.GetUserID(r) != ownerID {
+		http.Error(w, "Access denied", http.StatusForbidden)
+		return
+	}
 	filePath := filepath.Join(h.coverDir, parts[0], parts[1])
-	http.ServeFile(w, r, filePath)
+	serveUserFile(w, r, filePath, userFilesInlineImages)
+}
+
+func validNumericPathSegment(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validUploadStorageID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, ch := range value {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func validAssetFilename(value string) bool {
+	return value != "" &&
+		value != "." &&
+		value != ".." &&
+		!strings.ContainsAny(value, `/\`)
 }
 
 // ==================== Icon Library Management ====================

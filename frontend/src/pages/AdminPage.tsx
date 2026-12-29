@@ -48,7 +48,7 @@ export default function AdminPage() {
   const codeTheme = usePreferenceStore((state) => normalizeCodeTheme(state.preferences.code_theme));
   const setCodeTheme = usePreferenceStore((state) => state.setCodeTheme);
 
-  const { user: currentUser } = useAuthStore();
+  const { user: currentUser, logout } = useAuthStore();
   const isAdminUser = currentUser?.role === 'admin';
   const activeTab = new URLSearchParams(location.search).get('tab') || (isAdminUser ? 'users' : 'profile');
 
@@ -187,13 +187,10 @@ export default function AdminPage() {
   const [claudeSettingsError, setClaudeSettingsError] = useState('');
   const [claudeShowFullSettings, setClaudeShowFullSettings] = useState(false);
   const [claudeSystemPrompt, setClaudeSystemPrompt] = useState('');
-  const [claudeAllowBash, setClaudeAllowBash] = useState(false);
-  const [claudeAllowWeb, setClaudeAllowWeb] = useState(false);
   const [claudeTokenSaving, setClaudeTokenSaving] = useState(false);
   const [claudeTokenMsg, setClaudeTokenMsg] = useState('');
   const [claudePromptSaving, setClaudePromptSaving] = useState(false);
   const [claudePromptMsg, setClaudePromptMsg] = useState('');
-  const [claudeToolMsg, setClaudeToolMsg] = useState('');
 
   // ---- 图标选择器点击外部关闭 ----
   useEffect(() => {
@@ -345,11 +342,8 @@ export default function AdminPage() {
       setClaudeEnvModel(cfg.settings_json?.env?.ANTHROPIC_MODEL ?? '');
       setClaudeSettingsRaw(JSON.stringify(cfg.settings_json ?? {}, null, 2));
       setClaudeSystemPrompt(cfg.system_prompt ?? '');
-      setClaudeAllowBash(cfg.tool_config?.allow_bash ?? false);
-      setClaudeAllowWeb(cfg.tool_config?.allow_web ?? false);
       setClaudeTokenMsg('');
       setClaudePromptMsg('');
-      setClaudeToolMsg('');
     }).catch(() => setClaudeTokenMsg('加载 Claude 配置失败'));
   }, [activeTab]);
 
@@ -1874,9 +1868,7 @@ export default function AdminPage() {
     }
     try {
       await authApi.changePassword({ old_password: passwordForm.old_password, new_password: passwordForm.new_password });
-      setPasswordForm({ old_password: '', new_password: '', confirm_password: '' });
-      setPasswordMsg('密码修改成功');
-      setTimeout(() => setPasswordMsg(''), 2000);
+      logout();
     } catch (err: any) {
       setPasswordMsg(err.message || '密码修改失败');
     }
@@ -2138,32 +2130,6 @@ export default function AdminPage() {
     setClaudePromptMsg('');
   };
 
-  const handleToggleTool = async (key: 'allow_bash' | 'allow_web', value: boolean) => {
-    // 即时提交：先 optimistic UI，失败则回滚
-    const prevBash = claudeAllowBash;
-    const prevWeb = claudeAllowWeb;
-    if (key === 'allow_bash') setClaudeAllowBash(value);
-    else setClaudeAllowWeb(value);
-    setClaudeToolMsg('');
-    try {
-      const cfg: ClaudeAdminConfig = {
-        settings_json: claudeConfig?.settings_json ?? {},
-        system_prompt: claudeConfig?.system_prompt ?? '',
-        tool_config: {
-          allow_bash: key === 'allow_bash' ? value : prevBash,
-          allow_web: key === 'allow_web' ? value : prevWeb,
-        },
-      };
-      await claudeApi.updateConfig(cfg);
-      setClaudeConfig(cfg);
-    } catch (e: any) {
-      // 回滚
-      setClaudeAllowBash(prevBash);
-      setClaudeAllowWeb(prevWeb);
-      setClaudeToolMsg('工具权限保存失败: ' + (e.message || ''));
-    }
-  };
-
   const renderClaudeConfig = () => {
     return (
       <>
@@ -2259,32 +2225,12 @@ export default function AdminPage() {
             )}
           </section>
 
-          {/* 工具权限开关（变换即提交） */}
+          {/* 工具权限固定为文档范围，不允许管理员放开系统工具。 */}
           <section className="bg-white rounded-lg p-5 border border-notion-border">
             <h2 className="text-sm font-medium text-notion-text mb-3">工具权限</h2>
-            <div className="space-y-2">
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={claudeAllowBash}
-                  onChange={(e) => handleToggleTool('allow_bash', e.target.checked)}
-                  className="w-4 h-4 rounded border-notion-border text-notion-text focus:ring-blue-500"
-                />
-                <span className="text-sm text-notion-text">允许 Bash 工具（默认拒绝，启用前请评估风险）</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={claudeAllowWeb}
-                  onChange={(e) => handleToggleTool('allow_web', e.target.checked)}
-                  className="w-4 h-4 rounded border-notion-border text-notion-text focus:ring-blue-500"
-                />
-                <span className="text-sm text-notion-text">允许网络工具（WebSearch / WebFetch）</span>
-              </label>
-            </div>
-            {claudeToolMsg && (
-              <div className="text-xs text-red-600 mt-2">{claudeToolMsg}</div>
-            )}
+            <p className="text-sm text-notion-textSecondary">
+              Claude 仅允许读取和编辑当前空间的文档。Bash、网络、任务代理、MCP 及未识别工具始终禁用。
+            </p>
           </section>
 
           {/* 默认系统提示词 */}

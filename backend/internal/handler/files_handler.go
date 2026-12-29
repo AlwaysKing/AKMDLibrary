@@ -263,9 +263,7 @@ func (h *FilesHandler) Download(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "is a directory", http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", info.Name()))
-	http.ServeFile(w, r, abs)
+	serveUserFile(w, r, abs, userFilesDownloadOnly)
 }
 
 // CheckName handles GET /api/spaces/{slug}/files/check?name=...

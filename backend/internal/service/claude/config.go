@@ -99,6 +99,11 @@ func (s *ConfigStore) Save(cfg *AdminConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// System and network tools are intentionally not configurable. Keep the
+	// persisted shape for backwards compatibility, but never preserve a value
+	// that implies those tools can be enabled.
+	cfg.ToolConfig = ToolConfig{}
+
 	// settings.json
 	raw, err := json.MarshalIndent(cfg.SettingsJSON, "", "  ")
 	if err != nil {

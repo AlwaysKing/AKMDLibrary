@@ -238,7 +238,7 @@ func (h *PageHandler) ServeAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.ServeFile(w, r, filePath)
+	serveUserFile(w, r, filePath, userFilesInlineMedia)
 }
 
 // Duplicate handles POST /api/spaces/{slug}/pages/{id}/duplicate

@@ -1,0 +1,3294 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index bd449e1..26e3033 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -102,9 +102,11 @@ func New(cfg Config) (*App, error) {
+ 	siteSettingRepo := repository.NewSiteSettingRepository(db)
+ 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
+ 	toggleStateRepo := repository.NewToggleStateRepository(db)
++	sessionRepo := repository.NewSessionRepository(db)
+ 
+ 	// Initialize services
+-	authService := service.NewAuthService(userRepo, cfg.JWTSecret)
++	authService := service.NewAuthService(userRepo, sessionRepo, cfg.JWTSecret)
++	loginLimiter := service.NewLoginLimiter()
+ 	userService := service.NewUserService(userRepo, authService)
+ 	gitService := service.NewGitService(docsDir)
+ 	gitService.SetCredentialStore(service.NewCredentialStore(filepath.Join(dataDir, "git_credentials")))
+@@ -157,12 +159,12 @@ func New(cfg Config) (*App, error) {
+ 	}
+ 
+ 	// Initialize handlers
+-	authHandler := handler.NewAuthHandler(authService)
++	authHandler := handler.NewAuthHandler(authService, loginLimiter)
+ 	desktopHandler := handler.NewDesktopHandler(authService)
+ 	userHandler := handler.NewUserHandler(userService)
+ 	spaceHandler := handler.NewSpaceHandler(spaceService, authService, cfg.DesktopMode)
+ 	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService)
+-	uploadHandler := handler.NewUploadHandler(assetService, uploadDir, iconDir, coverDir)
++	uploadHandler := handler.NewUploadHandler(assetService, spaceService, uploadDir, iconDir, coverDir)
+ 	prefHandler := handler.NewPreferenceHandler(prefService)
+ 	personalHandler := handler.NewPersonalHandler(personalService)
+ 	siteSettingHandler := handler.NewSiteSettingHandler(siteSettingService, siteDir)
+@@ -177,13 +179,14 @@ func New(cfg Config) (*App, error) {
+ 	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
+ 
+ 	// Initialize middleware
+-	authMiddleware := middleware.NewAuthMiddleware(authService)
++	authMiddleware := middleware.NewAuthMiddleware(authService, spaceService)
+ 	featureFlagMiddleware := middleware.NewFeatureFlagMiddleware(spaceService)
+ 
+ 	// Router
+ 	r := chi.NewRouter()
+ 	r.Use(chimw.Logger)
+ 	r.Use(chimw.Recoverer)
++	r.Use(middleware.SecurityHeaders)
+ 	r.Use(pageDebugRequestLogger)
+ 	r.Use(middleware.ErrorLogging)
+ 	r.Use(cors.Handler(cors.Options{
+@@ -244,60 +247,78 @@ func New(cfg Config) (*App, error) {
+ 
+ 		// Spaces
+ 		r.Get("/api/spaces", spaceHandler.List)
+-		r.Get("/api/spaces/{slug}", spaceHandler.Get)
+-		r.Post("/api/spaces", spaceHandler.Create)
+-		r.Put("/api/spaces/{slug}", spaceHandler.Update)
+-		r.Delete("/api/spaces/{slug}", spaceHandler.Delete)
+-		r.Post("/api/spaces/{slug}/refresh", spaceHandler.Refresh)
+-		r.Put("/api/spaces/{slug}/feature-flags", spaceHandler.UpdateFeatureFlags)
++		r.With(authMiddleware.RequireSpaceReadAccess).Get("/api/spaces/{slug}", spaceHandler.Get)
+ 
+ 		// Space members
+-		r.Get("/api/spaces/{slug}/members", spaceHandler.ListMembers)
+-		r.Post("/api/spaces/{slug}/members", spaceHandler.AddMember)
+-		r.Put("/api/spaces/{slug}/members/{id}", spaceHandler.UpdateMember)
+-		r.Delete("/api/spaces/{slug}/members/{id}", spaceHandler.RemoveMember)
++		r.With(authMiddleware.RequireSpaceReadAccess).Get("/api/spaces/{slug}/members", spaceHandler.ListMembers)
++
++		// Space administration is restricted to global administrators.
++		r.Group(func(r chi.Router) {
++			r.Use(authMiddleware.RequireAdmin)
++			r.Post("/api/spaces", spaceHandler.Create)
++			r.Put("/api/spaces/{slug}", spaceHandler.Update)
++			r.Delete("/api/spaces/{slug}", spaceHandler.Delete)
++			r.Post("/api/spaces/{slug}/refresh", spaceHandler.Refresh)
++			r.Put("/api/spaces/{slug}/feature-flags", spaceHandler.UpdateFeatureFlags)
++			r.Post("/api/spaces/{slug}/members", spaceHandler.AddMember)
++			r.Put("/api/spaces/{slug}/members/{id}", spaceHandler.UpdateMember)
++			r.Delete("/api/spaces/{slug}/members/{id}", spaceHandler.RemoveMember)
++		})
+ 
+ 		// Pages
+ 		r.Get("/api/spaces/{slug}/pages", pageHandler.GetTree)
+ 		r.Get("/api/spaces/{slug}/pages/starred", pageHandler.ListStarred)
+ 		r.Get("/api/spaces/{slug}/pages/recent", pageHandler.ListRecent)
+ 		r.Get("/api/spaces/{slug}/pages/{id}", pageHandler.GetByID)
+-		r.Post("/api/spaces/{slug}/pages", pageHandler.Create)
+-		r.Put("/api/spaces/{slug}/pages/{id}", pageHandler.Update)
+-		r.Put("/api/spaces/{slug}/pages/{id}/meta", pageHandler.UpdateMeta)
+-		r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
+-		r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
+-		r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
+ 		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
+ 		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
+ 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
+-		r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
++
++		r.Group(func(r chi.Router) {
++			r.Use(authMiddleware.RequireSpaceEditAccess)
++			r.Post("/api/spaces/{slug}/pages", pageHandler.Create)
++			r.Put("/api/spaces/{slug}/pages/{id}", pageHandler.Update)
++			r.Put("/api/spaces/{slug}/pages/{id}/meta", pageHandler.UpdateMeta)
++			r.Post("/api/spaces/{slug}/pages/{id}/duplicate", pageHandler.Duplicate)
++			r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
++			r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
++			r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
++		})
+ 
+ 		// Synced blocks
+ 		r.Get("/api/spaces/{slug}/synced-block", syncedBlockHandler.Get)
+-		r.Put("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Update)
+-		r.Post("/api/spaces/{slug}/synced-block/wrap-source", syncedBlockHandler.WrapSource)
+-		r.Delete("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Delete)
++		r.Group(func(r chi.Router) {
++			r.Use(authMiddleware.RequireSpaceEditAccess)
++			r.Put("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Update)
++			r.Post("/api/spaces/{slug}/synced-block/wrap-source", syncedBlockHandler.WrapSource)
++			r.Delete("/api/spaces/{slug}/synced-block/{sourceBlockId}", syncedBlockHandler.Delete)
++		})
+ 
+ 		// Trash
+ 		r.Get("/api/spaces/{slug}/trash", pageHandler.ListTrash)
+-		r.Post("/api/spaces/{slug}/trash/restore", pageHandler.RestoreFromTrash)
+-		r.Post("/api/spaces/{slug}/trash/delete", pageHandler.PermanentDelete)
++		r.Group(func(r chi.Router) {
++			r.Use(authMiddleware.RequireSpaceEditAccess)
++			r.Post("/api/spaces/{slug}/trash/restore", pageHandler.RestoreFromTrash)
++			r.Post("/api/spaces/{slug}/trash/delete", pageHandler.PermanentDelete)
++		})
+ 
+ 		// Git (per-space; UI hides these when space isn't a git repo).
+ 		// RequireGitFeature returns 403 when feature_flags.git is off.
+ 		r.Group(func(r chi.Router) {
+ 			r.Use(featureFlagMiddleware.RequireGitFeature)
+ 			r.Get("/api/spaces/{slug}/git/state", gitHandler.State)
+-			r.Post("/api/spaces/{slug}/git/commit", gitHandler.Commit)
+-			r.Post("/api/spaces/{slug}/git/restore", gitHandler.Restore)
+-			r.Post("/api/spaces/{slug}/git/push", gitHandler.Push)
+-			r.Post("/api/spaces/{slug}/git/pull", gitHandler.Pull)
+ 			r.Get("/api/spaces/{slug}/git/config", gitHandler.GetConfig)
+-			r.Put("/api/spaces/{slug}/git/config", gitHandler.SetConfig)
+ 			r.Get("/api/spaces/{slug}/git/credentials", gitHandler.GetCredential)
+-			r.Put("/api/spaces/{slug}/git/credentials", gitHandler.SetCredential)
+-			r.Delete("/api/spaces/{slug}/git/credentials", gitHandler.DeleteCredential)
++			r.Group(func(r chi.Router) {
++				r.Use(authMiddleware.RequireSpaceEditAccess)
++				r.Post("/api/spaces/{slug}/git/commit", gitHandler.Commit)
++				r.Post("/api/spaces/{slug}/git/restore", gitHandler.Restore)
++				r.Post("/api/spaces/{slug}/git/push", gitHandler.Push)
++				r.Post("/api/spaces/{slug}/git/pull", gitHandler.Pull)
++				r.Put("/api/spaces/{slug}/git/config", gitHandler.SetConfig)
++				r.Put("/api/spaces/{slug}/git/credentials", gitHandler.SetCredential)
++				r.Delete("/api/spaces/{slug}/git/credentials", gitHandler.DeleteCredential)
++			})
+ 		})
+ 
+ 		// Search (per-space, streamed as NDJSON)
+@@ -306,12 +327,15 @@ func New(cfg Config) (*App, error) {
+ 		// Files (per-space shared file pool under <space>/_files/)
+ 		r.Get("/api/spaces/{slug}/files", filesHandler.List)
+ 		r.Get("/api/spaces/{slug}/files/content", filesHandler.GetContent)
+-		r.Put("/api/spaces/{slug}/files/content", filesHandler.PutContent)
+ 		r.Get("/api/spaces/{slug}/files/download", filesHandler.Download)
+ 		r.Get("/api/spaces/{slug}/files/check", filesHandler.CheckName)
+-		r.Post("/api/spaces/{slug}/files/upload", filesHandler.Upload)
+-		r.Put("/api/spaces/{slug}/files/rename", filesHandler.Rename)
+-		r.Delete("/api/spaces/{slug}/files", filesHandler.Delete)
++		r.Group(func(r chi.Router) {
++			r.Use(authMiddleware.RequireSpaceEditAccess)
++			r.Put("/api/spaces/{slug}/files/content", filesHandler.PutContent)
++			r.Post("/api/spaces/{slug}/files/upload", filesHandler.Upload)
++			r.Put("/api/spaces/{slug}/files/rename", filesHandler.Rename)
++			r.Delete("/api/spaces/{slug}/files", filesHandler.Delete)
++		})
+ 
+ 		// Databases (per-space file-backed data sources under <space>/_database/)
+ 		r.Get("/api/spaces/{slug}/databases", databaseHandler.List)
+@@ -380,14 +404,14 @@ func New(cfg Config) (*App, error) {
+ 		r.Put("/api/covers/rename", uploadHandler.RenameCover)
+ 	})
+ 
+-	// Public upload files
+-	r.Get("/api/upload/{filename}", uploadHandler.ServeUpload)
++	// User-owned files carry no application cookies on an isolated domain, so
++	// same-origin serving uses a dedicated HttpOnly asset cookie and a strict
++	// inline/download policy.
++	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/upload/*", uploadHandler.ServeUpload)
+ 
+-	// Public icon library files
+-	r.Get("/api/icons/*", uploadHandler.ServeIcon)
++	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/icons/*", uploadHandler.ServeIcon)
+ 
+-	// Public cover library files
+-	r.Get("/api/covers/*", uploadHandler.ServeCover)
++	r.With(authMiddleware.RequireUserAssetAccess).Get("/api/covers/*", uploadHandler.ServeCover)
+ 
+ 	// Public site assets (favicon, logo)
+ 	// IMPORTANT: literal PWA-icon paths must be registered before `{filename}`
+@@ -400,8 +424,9 @@ func New(cfg Config) (*App, error) {
+ 	// Public PWA manifest (dynamic — reflects current site name + favicon)
+ 	r.Get("/api/manifest.webmanifest", siteSettingHandler.ServeManifest)
+ 
+-	// Public page assets (cover images, etc.) — no auth needed for CSS background-image
+-	r.Get("/api/spaces/{slug}/pages/{id}/assets/*", pageHandler.ServeAsset)
++	// Private page assets use a scoped HttpOnly cookie because browser media
++	// requests (img/src, CSS backgrounds) cannot attach an Authorization header.
++	r.With(authMiddleware.RequireSpaceAssetAccess).Get("/api/spaces/{slug}/pages/{id}/assets/*", pageHandler.ServeAsset)
+ 
+ 	// Serve frontend static files + SPA fallback.
+ 	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/app/app_test.go b/backend/internal/app/app_test.go
+new file mode 100644
+index 0000000..f1cafc2
+--- /dev/null
++++ b/backend/internal/app/app_test.go
+@@ -0,0 +1,433 @@
++package app
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/middleware"
++	"github.com/alwaysking/akmdlibrary/internal/model"
++)
++
++func TestSpaceAdministrationAuthorization(t *testing.T) {
++	application := newTestApplication(t)
++	adminToken := loginForAuthorizationTest(t, application, "admin", "admin123")
++
++	outsider := createUserForAuthorizationTest(t, application, adminToken, "outsider")
++	viewer := createUserForAuthorizationTest(t, application, adminToken, "viewer")
++	editor := createUserForAuthorizationTest(t, application, adminToken, "editor")
++	outsiderToken, outsiderAssetCookie := loginSessionForAuthorizationTest(t, application, "outsider", "test-password")
++	viewerToken, viewerAssetCookie := loginSessionForAuthorizationTest(t, application, "viewer", "test-password")
++	editorToken := loginForAuthorizationTest(t, application, "editor", "test-password")
++
++	space := createSpaceForAuthorizationTest(t, application, adminToken, "PrivateSpace")
++	viewerMember := addMemberForAuthorizationTest(t, application, adminToken, space.Slug, viewer.ID, "viewer")
++	editorMember := addMemberForAuthorizationTest(t, application, adminToken, space.Slug, editor.ID, "editor")
++	if status := doTestRequest(t, application, http.MethodPut, "/api/spaces/"+space.Slug+"/feature-flags", adminToken, model.FeatureFlags{Git: true}); status != http.StatusOK {
++		t.Fatalf("enable git status = %d, want %d", status, http.StatusOK)
++	}
++
++	if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug, outsiderToken, nil); status != http.StatusForbidden {
++		t.Fatalf("outsider GET space status = %d, want %d", status, http.StatusForbidden)
++	}
++	if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug+"/members", outsiderToken, nil); status != http.StatusForbidden {
++		t.Fatalf("outsider GET members status = %d, want %d", status, http.StatusForbidden)
++	}
++
++	for _, token := range []string{viewerToken, editorToken} {
++		if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug, token, nil); status != http.StatusOK {
++			t.Fatalf("member GET space status = %d, want %d", status, http.StatusOK)
++		}
++		if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug+"/members", token, nil); status != http.StatusOK {
++			t.Fatalf("member GET members status = %d, want %d", status, http.StatusOK)
++		}
++	}
++
++	memberCredentials := []struct {
++		name     string
++		token    string
++		memberID int
++	}{
++		{name: "viewer", token: viewerToken, memberID: viewerMember.ID},
++		{name: "editor", token: editorToken, memberID: editorMember.ID},
++	}
++	managementRequests := []struct {
++		name   string
++		method string
++		path   string
++		body   any
++	}{
++		{name: "create space", method: http.MethodPost, path: "/api/spaces", body: map[string]any{"name": "Unauthorized Space"}},
++		{name: "update space", method: http.MethodPut, path: "/api/spaces/" + space.Slug, body: map[string]any{"description": "changed"}},
++		{name: "delete space", method: http.MethodDelete, path: "/api/spaces/" + space.Slug},
++		{name: "refresh space", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/refresh"},
++		{name: "update feature flags", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/feature-flags", body: model.FeatureFlags{}},
++		{name: "add member", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/members", body: model.AddMemberRequest{UserID: outsider.ID, Role: "viewer"}},
++		{name: "update self role", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/members/1", body: model.UpdateMemberRequest{Role: "viewer"}},
++		{name: "delete self membership", method: http.MethodDelete, path: "/api/spaces/" + space.Slug + "/members/1"},
++	}
++
++	for _, credentials := range memberCredentials {
++		for _, request := range managementRequests {
++			path := request.path
++			if request.name == "update self role" || request.name == "delete self membership" {
++				path = "/api/spaces/" + space.Slug + "/members/" + strconv.Itoa(credentials.memberID)
++			}
++			status := doTestRequest(t, application, request.method, path, credentials.token, request.body)
++			if status != http.StatusForbidden {
++				t.Fatalf("%s %s status = %d, want %d", credentials.name, request.name, status, http.StatusForbidden)
++			}
++		}
++	}
++
++	page := createPageForAuthorizationTest(t, application, editorToken, space.Slug, "Editor Page")
++	contentWriteRequests := []struct {
++		name   string
++		method string
++		path   string
++	}{
++		{name: "create page", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/pages"},
++		{name: "update page", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID},
++		{name: "update page meta", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID + "/meta"},
++		{name: "duplicate page", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID + "/duplicate"},
++		{name: "restore page", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID + "/restore"},
++		{name: "move page", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID + "/move"},
++		{name: "delete page", method: http.MethodDelete, path: "/api/spaces/" + space.Slug + "/pages/" + page.ID},
++		{name: "update synced block", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/synced-block/source"},
++		{name: "wrap synced block", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/synced-block/wrap-source"},
++		{name: "delete synced block", method: http.MethodDelete, path: "/api/spaces/" + space.Slug + "/synced-block/source"},
++		{name: "restore trash", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/trash/restore"},
++		{name: "permanent delete trash", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/trash/delete"},
++		{name: "git commit", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/git/commit"},
++		{name: "git restore", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/git/restore"},
++		{name: "git push", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/git/push"},
++		{name: "git pull", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/git/pull"},
++		{name: "update git config", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/git/config"},
++		{name: "update git credential", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/git/credentials"},
++		{name: "delete git credential", method: http.MethodDelete, path: "/api/spaces/" + space.Slug + "/git/credentials"},
++		{name: "update shared file", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/files/content?path=_files/viewer.txt"},
++		{name: "upload shared file", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/files/upload"},
++		{name: "rename shared file", method: http.MethodPut, path: "/api/spaces/" + space.Slug + "/files/rename"},
++		{name: "delete shared file", method: http.MethodDelete, path: "/api/spaces/" + space.Slug + "/files?path=_files/viewer.txt"},
++		{name: "create database", method: http.MethodPost, path: "/api/spaces/" + space.Slug + "/databases"},
++	}
++	for _, request := range contentWriteRequests {
++		if status := doTestRequest(t, application, request.method, request.path, viewerToken, map[string]any{}); status != http.StatusForbidden {
++			t.Fatalf("viewer %s status = %d, want %d", request.name, status, http.StatusForbidden)
++		}
++	}
++	if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug+"/files", viewerToken, nil); status != http.StatusOK {
++		t.Fatalf("viewer list files status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doMultipartTestRequest(t, application, "/api/upload", viewerToken, map[string]string{
++		"page_id":    page.ID,
++		"space_slug": space.Slug,
++	}); status != http.StatusForbidden {
++		t.Fatalf("viewer page upload status = %d, want %d", status, http.StatusForbidden)
++	}
++	status, uploadResponse := doMultipartAuthorizationTestRequest(t, application, "/api/upload", editorToken, map[string]string{
++		"page_id":    page.ID,
++		"space_slug": space.Slug,
++	})
++	if status != http.StatusOK {
++		t.Fatalf("editor page upload status = %d, want %d", status, http.StatusOK)
++	}
++	var uploadResult struct {
++		Path string `json:"path"`
++	}
++	if err := json.Unmarshal(uploadResponse, &uploadResult); err != nil {
++		t.Fatalf("decode upload response: %v", err)
++	}
++	if uploadResult.Path == "" {
++		t.Fatal("editor page upload returned an empty asset path")
++	}
++	if status := doTestRequest(t, application, http.MethodGet, uploadResult.Path, "", nil); status != http.StatusUnauthorized {
++		t.Fatalf("unauthenticated asset GET status = %d, want %d", status, http.StatusUnauthorized)
++	}
++	if status := doCookieTestRequest(t, application, http.MethodGet, uploadResult.Path, outsiderAssetCookie); status != http.StatusForbidden {
++		t.Fatalf("outsider asset GET status = %d, want %d", status, http.StatusForbidden)
++	}
++	if status := doCookieTestRequest(t, application, http.MethodGet, uploadResult.Path, viewerAssetCookie); status != http.StatusOK {
++		t.Fatalf("viewer asset GET status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doTestRequest(t, application, http.MethodGet, uploadResult.Path, editorToken, nil); status != http.StatusOK {
++		t.Fatalf("editor Bearer asset GET status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doCookieTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug, viewerAssetCookie); status != http.StatusUnauthorized {
++		t.Fatalf("asset cookie on regular API status = %d, want %d", status, http.StatusUnauthorized)
++	}
++
++	status, genericUploadOne := doMultipartAuthorizationTestRequest(t, application, "/api/upload", editorToken, nil)
++	if status != http.StatusOK {
++		t.Fatalf("generic upload status = %d, want %d", status, http.StatusOK)
++	}
++	_, genericUploadTwo := doMultipartAuthorizationTestRequest(t, application, "/api/upload", editorToken, nil)
++	var genericOne, genericTwo struct {
++		Path string `json:"path"`
++	}
++	if err := json.Unmarshal(genericUploadOne, &genericOne); err != nil {
++		t.Fatalf("decode first generic upload: %v", err)
++	}
++	if err := json.Unmarshal(genericUploadTwo, &genericTwo); err != nil {
++		t.Fatalf("decode second generic upload: %v", err)
++	}
++	if genericOne.Path == genericTwo.Path {
++		t.Fatalf("same-name uploads used the same storage path: %s", genericOne.Path)
++	}
++	if status := doTestRequest(t, application, http.MethodGet, genericOne.Path, "", nil); status != http.StatusUnauthorized {
++		t.Fatalf("unauthenticated generic asset status = %d, want %d", status, http.StatusUnauthorized)
++	}
++	genericRecorder := doCookieRecorder(t, application, http.MethodGet, genericOne.Path, viewerAssetCookie)
++	if genericRecorder.Code != http.StatusOK {
++		t.Fatalf("authenticated generic asset status = %d, want %d", genericRecorder.Code, http.StatusOK)
++	}
++	if genericRecorder.Header().Get("Content-Type") != "application/octet-stream" {
++		t.Fatalf("generic text asset Content-Type = %q", genericRecorder.Header().Get("Content-Type"))
++	}
++	if disposition := genericRecorder.Header().Get("Content-Disposition"); !strings.HasPrefix(disposition, "attachment;") {
++		t.Fatalf("generic text asset Content-Disposition = %q", disposition)
++	}
++	if status := doTestRequest(t, application, http.MethodGet, "/api/icons/1/test.png", "", nil); status != http.StatusUnauthorized {
++		t.Fatalf("unauthenticated icon status = %d, want %d", status, http.StatusUnauthorized)
++	}
++	if status := doTestRequest(t, application, http.MethodPost, "/api/icons/use", viewerToken, map[string]string{
++		"icon_name":  "test.png",
++		"page_id":    page.ID,
++		"space_slug": space.Slug,
++	}); status != http.StatusForbidden {
++		t.Fatalf("viewer use icon status = %d, want %d", status, http.StatusForbidden)
++	}
++	if status := doTestRequest(t, application, http.MethodPost, "/api/covers/use", viewerToken, map[string]string{
++		"cover_name": "test.png",
++		"page_id":    page.ID,
++		"space_slug": space.Slug,
++	}); status != http.StatusForbidden {
++		t.Fatalf("viewer use cover status = %d, want %d", status, http.StatusForbidden)
++	}
++
++	if status := doTestRequest(t, application, http.MethodGet, "/api/spaces/"+space.Slug, adminToken, nil); status != http.StatusOK {
++		t.Fatalf("global admin GET space status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doTestRequest(t, application, http.MethodPut, "/api/spaces/"+space.Slug, adminToken, map[string]any{"description": "managed by admin"}); status != http.StatusOK {
++		t.Fatalf("global admin update space status = %d, want %d", status, http.StatusOK)
++	}
++
++	disposable := createSpaceForAuthorizationTest(t, application, adminToken, "DisposableSpace")
++	if status := doTestRequest(t, application, http.MethodDelete, "/api/spaces/"+disposable.Slug, adminToken, nil); status != http.StatusNoContent {
++		t.Fatalf("global admin delete space status = %d, want %d", status, http.StatusNoContent)
++	}
++}
++
++func newTestApplication(t *testing.T) *App {
++	t.Helper()
++	root := t.TempDir()
++	application, err := New(Config{
++		DocsDir:      filepath.Join(root, "docs"),
++		DataDir:      filepath.Join(root, "data"),
++		FrontendDist: filepath.Join(root, "html"),
++		JWTSecret:    "authorization-test-secret",
++	})
++	if err != nil {
++		t.Fatalf("create application: %v", err)
++	}
++	t.Cleanup(func() {
++		if err := application.Close(); err != nil {
++			t.Errorf("close application: %v", err)
++		}
++	})
++	return application
++}
++
++func loginForAuthorizationTest(t *testing.T, application *App, username, password string) string {
++	t.Helper()
++	token, _ := loginSessionForAuthorizationTest(t, application, username, password)
++	return token
++}
++
++func loginSessionForAuthorizationTest(t *testing.T, application *App, username, password string) (string, *http.Cookie) {
++	t.Helper()
++	body, err := json.Marshal(model.LoginRequest{Username: username, Password: password})
++	if err != nil {
++		t.Fatalf("marshal login request: %v", err)
++	}
++	request := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	recorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(recorder, request)
++	if recorder.Code != http.StatusOK {
++		t.Fatalf("login %s status = %d, body = %s", username, recorder.Code, recorder.Body.String())
++	}
++	var result struct {
++		Token string `json:"token"`
++	}
++	if err := json.Unmarshal(recorder.Body.Bytes(), &result); err != nil {
++		t.Fatalf("decode login response: %v", err)
++	}
++	var assetCookie *http.Cookie
++	for _, cookie := range recorder.Result().Cookies() {
++		if cookie.Name == middleware.AssetTokenCookieName && cookie.Value != "" {
++			assetCookie = cookie
++			break
++		}
++	}
++	if assetCookie == nil {
++		t.Fatalf("login %s did not set %s", username, middleware.AssetTokenCookieName)
++	}
++	return result.Token, assetCookie
++}
++
++func createUserForAuthorizationTest(t *testing.T, application *App, adminToken, username string) model.User {
++	t.Helper()
++	body, err := json.Marshal(model.CreateUserRequest{
++		Username:    username,
++		Password:    "test-password",
++		DisplayName: username,
++		Role:        "user",
++	})
++	if err != nil {
++		t.Fatalf("marshal create user request: %v", err)
++	}
++	status, response := doAuthorizationTestRequest(t, application, http.MethodPost, "/api/users", adminToken, bytes.NewReader(body))
++	if status != http.StatusCreated {
++		t.Fatalf("create user %s status = %d, body = %s", username, status, response)
++	}
++	var user model.User
++	if err := json.Unmarshal(response, &user); err != nil {
++		t.Fatalf("decode create user response: %v", err)
++	}
++	return user
++}
++
++func createSpaceForAuthorizationTest(t *testing.T, application *App, adminToken, name string) model.Space {
++	t.Helper()
++	body, err := json.Marshal(model.CreateSpaceRequest{Name: name})
++	if err != nil {
++		t.Fatalf("marshal create space request: %v", err)
++	}
++	status, response := doAuthorizationTestRequest(t, application, http.MethodPost, "/api/spaces", adminToken, bytes.NewReader(body))
++	if status != http.StatusCreated {
++		t.Fatalf("create space %s status = %d, body = %s", name, status, response)
++	}
++	var space model.Space
++	if err := json.Unmarshal(response, &space); err != nil {
++		t.Fatalf("decode create space response: %v", err)
++	}
++	return space
++}
++
++func createPageForAuthorizationTest(t *testing.T, application *App, token, slug, title string) model.Page {
++	t.Helper()
++	body, err := json.Marshal(model.CreatePageRequest{Title: title})
++	if err != nil {
++		t.Fatalf("marshal create page request: %v", err)
++	}
++	status, response := doAuthorizationTestRequest(t, application, http.MethodPost, "/api/spaces/"+slug+"/pages", token, bytes.NewReader(body))
++	if status != http.StatusCreated {
++		t.Fatalf("create page status = %d, body = %s", status, response)
++	}
++	var page model.Page
++	if err := json.Unmarshal(response, &page); err != nil {
++		t.Fatalf("decode create page response: %v", err)
++	}
++	return page
++}
++
++func addMemberForAuthorizationTest(t *testing.T, application *App, adminToken, slug string, userID int, role string) model.SpaceMember {
++	t.Helper()
++	body, err := json.Marshal(model.AddMemberRequest{UserID: userID, Role: role})
++	if err != nil {
++		t.Fatalf("marshal add member request: %v", err)
++	}
++	status, response := doAuthorizationTestRequest(t, application, http.MethodPost, "/api/spaces/"+slug+"/members", adminToken, bytes.NewReader(body))
++	if status != http.StatusCreated {
++		t.Fatalf("add member status = %d, body = %s", status, response)
++	}
++	var member model.SpaceMember
++	if err := json.Unmarshal(response, &member); err != nil {
++		t.Fatalf("decode add member response: %v", err)
++	}
++	return member
++}
++
++func doTestRequest(t *testing.T, application *App, method, path, token string, body any) int {
++	t.Helper()
++	var reader io.Reader
++	if body != nil {
++		data, err := json.Marshal(body)
++		if err != nil {
++			t.Fatalf("marshal request body: %v", err)
++		}
++		reader = bytes.NewReader(data)
++	}
++	status, _ := doAuthorizationTestRequest(t, application, method, path, token, reader)
++	return status
++}
++
++func doMultipartTestRequest(t *testing.T, application *App, path, token string, fields map[string]string) int {
++	t.Helper()
++	status, _ := doMultipartAuthorizationTestRequest(t, application, path, token, fields)
++	return status
++}
++
++func doMultipartAuthorizationTestRequest(t *testing.T, application *App, path, token string, fields map[string]string) (int, []byte) {
++	t.Helper()
++	var body bytes.Buffer
++	writer := multipart.NewWriter(&body)
++	for name, value := range fields {
++		if err := writer.WriteField(name, value); err != nil {
++			t.Fatalf("write multipart field: %v", err)
++		}
++	}
++	file, err := writer.CreateFormFile("file", "test.txt")
++	if err != nil {
++		t.Fatalf("create multipart file: %v", err)
++	}
++	if _, err := file.Write([]byte("test attachment")); err != nil {
++		t.Fatalf("write multipart file: %v", err)
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("close multipart writer: %v", err)
++	}
++
++	request := httptest.NewRequest(http.MethodPost, path, &body)
++	request.Header.Set("Authorization", "Bearer "+token)
++	request.Header.Set("Content-Type", writer.FormDataContentType())
++	recorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(recorder, request)
++	return recorder.Code, recorder.Body.Bytes()
++}
++
++func doCookieTestRequest(t *testing.T, application *App, method, path string, cookie *http.Cookie) int {
++	t.Helper()
++	return doCookieRecorder(t, application, method, path, cookie).Code
++}
++
++func doCookieRecorder(t *testing.T, application *App, method, path string, cookie *http.Cookie) *httptest.ResponseRecorder {
++	t.Helper()
++	request := httptest.NewRequest(method, path, nil)
++	request.AddCookie(cookie)
++	recorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(recorder, request)
++	return recorder
++}
++
++func doAuthorizationTestRequest(t *testing.T, application *App, method, path, token string, body io.Reader) (int, []byte) {
++	t.Helper()
++	request := httptest.NewRequest(method, path, body)
++	if token != "" {
++		request.Header.Set("Authorization", "Bearer "+token)
++	}
++	if body != nil {
++		request.Header.Set("Content-Type", "application/json")
++	}
++	recorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(recorder, request)
++	return recorder.Code, recorder.Body.Bytes()
++}
+diff --git a/backend/internal/app/auth_security_test.go b/backend/internal/app/auth_security_test.go
+new file mode 100644
+index 0000000..cb872b4
+--- /dev/null
++++ b/backend/internal/app/auth_security_test.go
+@@ -0,0 +1,50 @@
++package app
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++)
++
++func TestLogoutRevokesAccessToken(t *testing.T) {
++	application := newTestApplication(t)
++	token := loginForAuthorizationTest(t, application, "admin", "admin123")
++
++	if status := doTestRequest(t, application, http.MethodGet, "/api/auth/me", token, nil); status != http.StatusOK {
++		t.Fatalf("me before logout status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doTestRequest(t, application, http.MethodPost, "/api/auth/logout", token, nil); status != http.StatusOK {
++		t.Fatalf("logout status = %d, want %d", status, http.StatusOK)
++	}
++	if status := doTestRequest(t, application, http.MethodGet, "/api/auth/me", token, nil); status != http.StatusUnauthorized {
++		t.Fatalf("me after logout status = %d, want %d", status, http.StatusUnauthorized)
++	}
++}
++
++func TestLoginRateLimit(t *testing.T) {
++	application := newTestApplication(t)
++
++	for attempt := 1; attempt <= 5; attempt++ {
++		body, _ := json.Marshal(model.LoginRequest{Username: "admin", Password: "wrong-password"})
++		status, _ := doAuthorizationTestRequest(t, application, http.MethodPost, "/api/auth/login", "", bytes.NewReader(body))
++		if status != http.StatusUnauthorized {
++			t.Fatalf("failed login %d status = %d, want %d", attempt, status, http.StatusUnauthorized)
++		}
++	}
++
++	body, _ := json.Marshal(model.LoginRequest{Username: "admin", Password: "admin123"})
++	request := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	recorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(recorder, request)
++	if recorder.Code != http.StatusTooManyRequests {
++		t.Fatalf("blocked login status = %d, want %d", recorder.Code, http.StatusTooManyRequests)
++	}
++	if recorder.Header().Get("Retry-After") == "" {
++		t.Fatal("blocked login did not include Retry-After")
++	}
++}
+diff --git a/backend/internal/handler/auth_handler.go b/backend/internal/handler/auth_handler.go
+index c99b7a1..1b66e2f 100644
+--- a/backend/internal/handler/auth_handler.go
++++ b/backend/internal/handler/auth_handler.go
+@@ -2,8 +2,12 @@ package handler
+ 
+ import (
+ 	"encoding/json"
++	"errors"
++	"net"
+ 	"net/http"
++	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/middleware"
+ 	"github.com/alwaysking/akmdlibrary/internal/model"
+@@ -11,14 +15,16 @@ import (
+ )
+ 
+ type AuthHandler struct {
+-	authService *service.AuthService
++	authService  *service.AuthService
++	loginLimiter *service.LoginLimiter
+ }
+ 
+ const refreshTokenCookieName = "akmd_refresh_token"
+ 
+-func NewAuthHandler(authService *service.AuthService) *AuthHandler {
++func NewAuthHandler(authService *service.AuthService, loginLimiter *service.LoginLimiter) *AuthHandler {
+ 	return &AuthHandler{
+-		authService: authService,
++		authService:  authService,
++		loginLimiter: loginLimiter,
+ 	}
+ }
+ 
+@@ -29,17 +35,24 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	response, err := h.authService.Login(req.Username, req.Password)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusUnauthorized)
++	clientIP := requestClientIP(r)
++	if retryAfter := h.loginLimiter.RetryAfter(req.Username, clientIP); retryAfter > 0 {
++		w.Header().Set("Retry-After", strconv.Itoa(int((retryAfter+time.Second-1)/time.Second)))
++		http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+ 		return
+ 	}
+ 
+-	refreshToken, refreshTTL, err := h.authService.GenerateRefreshToken(response.User.ID, req.RememberMe)
++	response, refreshToken, refreshTTL, err := h.authService.Login(req.Username, req.Password, req.RememberMe)
+ 	if err != nil {
+-		http.Error(w, "Failed to generate refresh token", http.StatusInternalServerError)
++		if errors.Is(err, service.ErrInvalidCredentials) {
++			h.loginLimiter.RecordFailure(req.Username, clientIP)
++			http.Error(w, err.Error(), http.StatusUnauthorized)
++			return
++		}
++		http.Error(w, "Failed to log in", http.StatusInternalServerError)
+ 		return
+ 	}
++	h.loginLimiter.RecordSuccess(req.Username, clientIP)
+ 	setRefreshTokenCookie(w, r, refreshToken, req.RememberMe, int(refreshTTL.Seconds()))
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+@@ -47,6 +60,12 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
++	if cookie, err := r.Cookie(refreshTokenCookieName); err == nil && cookie.Value != "" {
++		_ = h.authService.RevokeRefreshToken(cookie.Value)
++	}
++	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
++		_ = h.authService.RevokeAccessToken(strings.TrimPrefix(authHeader, "Bearer "))
++	}
+ 	clearRefreshTokenCookie(w, r)
+ 	w.WriteHeader(http.StatusOK)
+ 	json.NewEncoder(w).Encode(map[string]string{"message": "logged out"})
+@@ -65,6 +84,9 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
+ 		return
+ 	}
++	if _, err := r.Cookie(middleware.AssetTokenCookieName); err != nil {
++		setAssetTokenCookie(w, r, cookie.Value, false, 0)
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(response)
+@@ -136,6 +158,7 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	clearRefreshTokenCookie(w, r)
+ 	w.WriteHeader(http.StatusOK)
+ 	json.NewEncoder(w).Encode(map[string]string{"message": "password changed"})
+ }
+@@ -153,6 +176,23 @@ func setRefreshTokenCookie(w http.ResponseWriter, r *http.Request, token string,
+ 		cookie.MaxAge = maxAge
+ 	}
+ 	http.SetCookie(w, cookie)
++	setAssetTokenCookie(w, r, token, persistent, maxAge)
++}
++
++func setAssetTokenCookie(w http.ResponseWriter, r *http.Request, token string, persistent bool, maxAge int) {
++	clearAssetTokenCookiePath(w, r, "/api/spaces")
++	cookie := &http.Cookie{
++		Name:     middleware.AssetTokenCookieName,
++		Value:    token,
++		Path:     "/api",
++		HttpOnly: true,
++		SameSite: http.SameSiteLaxMode,
++		Secure:   isSecureRequest(r),
++	}
++	if persistent {
++		cookie.MaxAge = maxAge
++	}
++	http.SetCookie(w, cookie)
+ }
+ 
+ func clearRefreshTokenCookie(w http.ResponseWriter, r *http.Request) {
+@@ -165,8 +205,30 @@ func clearRefreshTokenCookie(w http.ResponseWriter, r *http.Request) {
+ 		SameSite: http.SameSiteLaxMode,
+ 		Secure:   isSecureRequest(r),
+ 	})
++	clearAssetTokenCookiePath(w, r, "/api")
++	clearAssetTokenCookiePath(w, r, "/api/spaces")
++}
++
++func clearAssetTokenCookiePath(w http.ResponseWriter, r *http.Request, path string) {
++	http.SetCookie(w, &http.Cookie{
++		Name:     middleware.AssetTokenCookieName,
++		Value:    "",
++		Path:     path,
++		MaxAge:   -1,
++		HttpOnly: true,
++		SameSite: http.SameSiteLaxMode,
++		Secure:   isSecureRequest(r),
++	})
+ }
+ 
+ func isSecureRequest(r *http.Request) bool {
+ 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+ }
++
++func requestClientIP(r *http.Request) string {
++	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
++	if err == nil {
++		return host
++	}
++	return strings.TrimSpace(r.RemoteAddr)
++}
+diff --git a/backend/internal/handler/files_handler.go b/backend/internal/handler/files_handler.go
+index b790941..e2e50e9 100644
+--- a/backend/internal/handler/files_handler.go
++++ b/backend/internal/handler/files_handler.go
+@@ -263,9 +263,7 @@ func (h *FilesHandler) Download(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "is a directory", http.StatusBadRequest)
+ 		return
+ 	}
+-	w.Header().Set("Content-Type", "application/octet-stream")
+-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", info.Name()))
+-	http.ServeFile(w, r, abs)
++	serveUserFile(w, r, abs, userFilesDownloadOnly)
+ }
+ 
+ // CheckName handles GET /api/spaces/{slug}/files/check?name=...
+diff --git a/backend/internal/handler/page_handler.go b/backend/internal/handler/page_handler.go
+index cbd4668..467f150 100644
+--- a/backend/internal/handler/page_handler.go
++++ b/backend/internal/handler/page_handler.go
+@@ -238,7 +238,7 @@ func (h *PageHandler) ServeAsset(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	http.ServeFile(w, r, filePath)
++	serveUserFile(w, r, filePath, userFilesInlineMedia)
+ }
+ 
+ // Duplicate handles POST /api/spaces/{slug}/pages/{id}/duplicate
+diff --git a/backend/internal/handler/upload_handler.go b/backend/internal/handler/upload_handler.go
+index 28d45d0..3d5dabe 100644
+--- a/backend/internal/handler/upload_handler.go
++++ b/backend/internal/handler/upload_handler.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -12,18 +13,21 @@ import (
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/middleware"
+ 	"github.com/alwaysking/akmdlibrary/internal/service"
++	"github.com/alwaysking/akmdlibrary/pkg/uuidutil"
+ )
+ 
+ type UploadHandler struct {
+ 	assetService *service.AssetService
++	spaceService *service.SpaceService
+ 	uploadDir    string
+ 	iconDir      string
+ 	coverDir     string
+ }
+ 
+-func NewUploadHandler(assetService *service.AssetService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
++func NewUploadHandler(assetService *service.AssetService, spaceService *service.SpaceService, uploadDir string, iconDir string, coverDir string) *UploadHandler {
+ 	return &UploadHandler{
+ 		assetService: assetService,
++		spaceService: spaceService,
+ 		uploadDir:    uploadDir,
+ 		iconDir:      iconDir,
+ 		coverDir:     coverDir,
+@@ -44,6 +48,8 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	defer file.Close()
++	userID := middleware.GetUserID(r)
++	filename := sanitizeDownloadFilename(header.Filename)
+ 
+ 	// Get page ID if provided
+ 	pageID := r.FormValue("page_id")
+@@ -55,8 +61,11 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 
+ 	var filePath string
+ 	if pageID != "" && slug != "" {
++		if !h.checkSpaceWriteAccess(w, r, slug) {
++			return
++		}
+ 		// Upload to page's _assets directory
+-		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, header.Filename, file)
++		relativePath, uploadErr := h.assetService.UploadAsset(slug, pageID, filename, file)
+ 		if uploadErr != nil {
+ 			http.Error(w, uploadErr.Error(), http.StatusInternalServerError)
+ 			return
+@@ -64,24 +73,31 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 		// Return the full serving URL so the frontend can use it directly
+ 		filePath = fmt.Sprintf("/api/spaces/%s/pages/%s/assets/%s", slug, pageID, relativePath)
+ 	} else {
+-		// Upload to system upload directory
+-		filePath = fmt.Sprintf("/api/upload/%s", header.Filename)
+-		uploadPath := filepath.Join(h.uploadDir, header.Filename)
++		// A random storage key prevents one user's upload from overwriting
++		// another user's file while preserving the original filename for display.
++		uploadID := uuidutil.NewPageID()
++		filePath = fmt.Sprintf(
++			"/api/upload/%d/%s/%s",
++			userID,
++			uploadID,
++			url.PathEscape(filename),
++		)
++		uploadPath := filepath.Join(h.uploadDir, strconv.Itoa(userID), uploadID, filename)
+ 		if err := saveUploadedFile(file, uploadPath); err != nil {
+ 			http.Error(w, "Failed to save file", http.StatusInternalServerError)
+ 			return
+ 		}
+ 	}
+ 
+-	userID := middleware.GetUserID(r)
+-	ext := filepath.Ext(header.Filename)
++	ext := filepath.Ext(filename)
+ 
+ 	// Add to icon library if requested
+ 	if r.FormValue("add_to_library") == "true" {
+ 		iconName := r.FormValue("icon_name")
+ 		if iconName == "" {
+-			iconName = strings.TrimSuffix(header.Filename, ext)
++			iconName = strings.TrimSuffix(filename, ext)
+ 		}
++		iconName = sanitizeDownloadFilename(iconName)
+ 
+ 		userDir := filepath.Join(h.iconDir, strconv.Itoa(userID))
+ 		iconPath := filepath.Join(userDir, iconName+ext)
+@@ -99,8 +115,9 @@ func (h *UploadHandler) Upload(w http.ResponseWriter, r *http.Request) {
+ 	if r.FormValue("add_to_cover_library") == "true" {
+ 		coverName := r.FormValue("cover_name")
+ 		if coverName == "" {
+-			coverName = strings.TrimSuffix(header.Filename, ext)
++			coverName = strings.TrimSuffix(filename, ext)
+ 		}
++		coverName = sanitizeDownloadFilename(coverName)
+ 
+ 		userDir := filepath.Join(h.coverDir, strconv.Itoa(userID))
+ 		coverPath := filepath.Join(userDir, coverName+ext)
+@@ -140,20 +157,23 @@ func saveUploadedFile(source io.Reader, targetPath string) error {
+ }
+ 
+ func (h *UploadHandler) ServeUpload(w http.ResponseWriter, r *http.Request) {
+-	filename := r.URL.Path[len("/api/upload/"):]
+-	if filename == "" {
+-		http.Error(w, "Filename required", http.StatusBadRequest)
+-		return
+-	}
+-
+-	// Security check
+-	if strings.Contains(filename, "..") || strings.Contains(filename, "/") {
+-		http.Error(w, "Invalid filename", http.StatusBadRequest)
+-		return
+-	}
+-
+-	filePath := filepath.Join(h.uploadDir, filename)
+-	http.ServeFile(w, r, filePath)
++	relative := strings.TrimPrefix(r.URL.Path, "/api/upload/")
++	parts := strings.Split(relative, "/")
++	var filePath string
++	switch {
++	case len(parts) == 1 && validAssetFilename(parts[0]):
++		// Legacy pre-isolation uploads remain downloadable.
++		filePath = filepath.Join(h.uploadDir, parts[0])
++	case len(parts) == 3 &&
++		validNumericPathSegment(parts[0]) &&
++		validUploadStorageID(parts[1]) &&
++		validAssetFilename(parts[2]):
++		filePath = filepath.Join(h.uploadDir, parts[0], parts[1], parts[2])
++	default:
++		http.NotFound(w, r)
++		return
++	}
++	serveUserFile(w, r, filePath, userFilesInlineImages)
+ }
+ 
+ // ==================== Icon Library ====================
+@@ -236,6 +256,9 @@ func (h *UploadHandler) UseIcon(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "Missing required fields", http.StatusBadRequest)
+ 		return
+ 	}
++	if !h.checkSpaceWriteAccess(w, r, req.SpaceSlug) {
++		return
++	}
+ 
+ 	// Open the icon file from library
+ 	iconPath := filepath.Join(h.iconDir, strconv.Itoa(userID), req.IconName)
+@@ -278,8 +301,17 @@ func (h *UploadHandler) ServeIcon(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	if !validNumericPathSegment(parts[0]) || !validAssetFilename(parts[1]) {
++		http.Error(w, "Invalid path", http.StatusBadRequest)
++		return
++	}
++	ownerID, _ := strconv.Atoi(parts[0])
++	if middleware.GetUserID(r) != ownerID {
++		http.Error(w, "Access denied", http.StatusForbidden)
++		return
++	}
+ 	filePath := filepath.Join(h.iconDir, parts[0], parts[1])
+-	http.ServeFile(w, r, filePath)
++	serveUserFile(w, r, filePath, userFilesInlineImages)
+ }
+ 
+ // ==================== Cover Library ====================
+@@ -361,6 +393,9 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "Missing required fields", http.StatusBadRequest)
+ 		return
+ 	}
++	if !h.checkSpaceWriteAccess(w, r, req.SpaceSlug) {
++		return
++	}
+ 
+ 	// Open the cover file from library
+ 	coverPath := filepath.Join(h.coverDir, strconv.Itoa(userID), req.CoverName)
+@@ -382,6 +417,25 @@ func (h *UploadHandler) UseCover(w http.ResponseWriter, r *http.Request) {
+ 	json.NewEncoder(w).Encode(map[string]string{"path": assetPath})
+ }
+ 
++func (h *UploadHandler) checkSpaceWriteAccess(w http.ResponseWriter, r *http.Request, slug string) bool {
++	userID := middleware.GetUserID(r)
++	space, err := h.spaceService.GetBySlug(slug)
++	if err != nil {
++		http.Error(w, "Space not found", http.StatusNotFound)
++		return false
++	}
++	role, ok := h.spaceService.MemberRole(space.ID, userID)
++	if !ok {
++		http.Error(w, "Access denied", http.StatusForbidden)
++		return false
++	}
++	if role != "editor" && role != "admin" {
++		http.Error(w, "Read only", http.StatusForbidden)
++		return false
++	}
++	return true
++}
++
+ // ServeCover serves a cover from the cover library (path: /api/covers/{userId}/{filename})
+ func (h *UploadHandler) ServeCover(w http.ResponseWriter, r *http.Request) {
+ 	// Path format: /api/covers/{userId}/{filename}
+@@ -403,8 +457,48 @@ func (h *UploadHandler) ServeCover(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	if !validNumericPathSegment(parts[0]) || !validAssetFilename(parts[1]) {
++		http.Error(w, "Invalid path", http.StatusBadRequest)
++		return
++	}
++	ownerID, _ := strconv.Atoi(parts[0])
++	if middleware.GetUserID(r) != ownerID {
++		http.Error(w, "Access denied", http.StatusForbidden)
++		return
++	}
+ 	filePath := filepath.Join(h.coverDir, parts[0], parts[1])
+-	http.ServeFile(w, r, filePath)
++	serveUserFile(w, r, filePath, userFilesInlineImages)
++}
++
++func validNumericPathSegment(value string) bool {
++	if value == "" {
++		return false
++	}
++	for _, ch := range value {
++		if ch < '0' || ch > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func validUploadStorageID(value string) bool {
++	if len(value) != 32 {
++		return false
++	}
++	for _, ch := range value {
++		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
++			return false
++		}
++	}
++	return true
++}
++
++func validAssetFilename(value string) bool {
++	return value != "" &&
++		value != "." &&
++		value != ".." &&
++		!strings.ContainsAny(value, `/\`)
+ }
+ 
+ // ==================== Icon Library Management ====================
+diff --git a/backend/internal/handler/user_file.go b/backend/internal/handler/user_file.go
+new file mode 100644
+index 0000000..71c6457
+--- /dev/null
++++ b/backend/internal/handler/user_file.go
+@@ -0,0 +1,114 @@
++package handler
++
++import (
++	"image"
++	_ "image/gif"
++	_ "image/jpeg"
++	_ "image/png"
++	"io"
++	"mime"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++
++	_ "golang.org/x/image/webp"
++)
++
++type userFilePolicy int
++
++const (
++	userFilesDownloadOnly userFilePolicy = iota
++	userFilesInlineImages
++	userFilesInlineMedia
++)
++
++const userFileCSP = "sandbox; default-src 'none'"
++
++func serveUserFile(w http.ResponseWriter, r *http.Request, filePath string, policy userFilePolicy) {
++	file, err := os.Open(filePath)
++	if err != nil {
++		http.NotFound(w, r)
++		return
++	}
++	defer file.Close()
++
++	info, err := file.Stat()
++	if err != nil || info.IsDir() {
++		http.NotFound(w, r)
++		return
++	}
++
++	contentType, inline := detectInlineUserFile(file, policy)
++	disposition := "attachment"
++	responseType := "application/octet-stream"
++	if inline {
++		disposition = "inline"
++		responseType = contentType
++	}
++	if _, err := file.Seek(0, io.SeekStart); err != nil {
++		http.Error(w, "Failed to read file", http.StatusInternalServerError)
++		return
++	}
++
++	filename := sanitizeDownloadFilename(info.Name())
++	header := w.Header()
++	header.Set("Content-Type", responseType)
++	header.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filename}))
++	header.Set("Content-Security-Policy", userFileCSP)
++	header.Set("X-Content-Type-Options", "nosniff")
++	header.Set("Cache-Control", "private, max-age=3600")
++	http.ServeContent(w, r, filename, info.ModTime(), file)
++}
++
++func detectInlineUserFile(file *os.File, policy userFilePolicy) (string, bool) {
++	if policy == userFilesDownloadOnly {
++		return "", false
++	}
++	if _, err := file.Seek(0, io.SeekStart); err != nil {
++		return "", false
++	}
++	if _, format, err := image.DecodeConfig(file); err == nil {
++		switch format {
++		case "png":
++			return "image/png", true
++		case "jpeg":
++			return "image/jpeg", true
++		case "gif":
++			return "image/gif", true
++		case "webp":
++			return "image/webp", true
++		}
++	}
++	if policy != userFilesInlineMedia {
++		return "", false
++	}
++
++	if _, err := file.Seek(0, io.SeekStart); err != nil {
++		return "", false
++	}
++	buffer := make([]byte, 512)
++	n, _ := io.ReadFull(file, buffer)
++	contentType := http.DetectContentType(buffer[:n])
++	switch contentType {
++	case "video/mp4", "video/webm", "video/ogg",
++		"audio/mpeg", "audio/mp4", "audio/wav", "audio/webm", "audio/ogg", "application/ogg":
++		return contentType, true
++	default:
++		return "", false
++	}
++}
++
++func sanitizeDownloadFilename(filename string) string {
++	filename = filepath.Base(strings.TrimSpace(filename))
++	filename = strings.Map(func(r rune) rune {
++		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
++			return -1
++		}
++		return r
++	}, filename)
++	if filename == "" || filename == "." {
++		return "download"
++	}
++	return filename
++}
+diff --git a/backend/internal/handler/user_file_test.go b/backend/internal/handler/user_file_test.go
+new file mode 100644
+index 0000000..4da1b84
+--- /dev/null
++++ b/backend/internal/handler/user_file_test.go
+@@ -0,0 +1,94 @@
++package handler
++
++import (
++	"encoding/binary"
++	"image"
++	"image/color"
++	"image/png"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestServeUserFileForcesActiveContentToDownload(t *testing.T) {
++	dir := t.TempDir()
++	for _, filename := range []string{"payload.html", "payload.svg", "payload.js", "fake.png"} {
++		path := filepath.Join(dir, filename)
++		content := "<html><script>alert(1)</script></html>"
++		if filename == "payload.svg" {
++			content = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`
++		}
++		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	for _, filename := range []string{"payload.html", "payload.svg", "payload.js", "fake.png"} {
++		path := filepath.Join(dir, filename)
++		recorder := httptest.NewRecorder()
++		serveUserFile(recorder, httptest.NewRequest(http.MethodGet, "/", nil), path, userFilesInlineMedia)
++		if recorder.Header().Get("Content-Type") != "application/octet-stream" {
++			t.Errorf("%s Content-Type = %q", filename, recorder.Header().Get("Content-Type"))
++		}
++		if disposition := recorder.Header().Get("Content-Disposition"); !strings.HasPrefix(disposition, "attachment;") {
++			t.Errorf("%s Content-Disposition = %q", filename, disposition)
++		}
++		if !strings.Contains(recorder.Header().Get("Content-Security-Policy"), "sandbox") {
++			t.Errorf("%s is missing sandbox CSP", filename)
++		}
++	}
++}
++
++func TestServeUserFileAllowsVerifiedRasterImageInline(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "image.png")
++	file, err := os.Create(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
++	img.Set(0, 0, color.White)
++	if err := png.Encode(file, img); err != nil {
++		t.Fatal(err)
++	}
++	if err := file.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	recorder := httptest.NewRecorder()
++	serveUserFile(recorder, httptest.NewRequest(http.MethodGet, "/", nil), path, userFilesInlineImages)
++	if recorder.Code != http.StatusOK {
++		t.Fatalf("status = %d", recorder.Code)
++	}
++	if recorder.Header().Get("Content-Type") != "image/png" {
++		t.Fatalf("Content-Type = %q", recorder.Header().Get("Content-Type"))
++	}
++	if disposition := recorder.Header().Get("Content-Disposition"); !strings.HasPrefix(disposition, "inline;") {
++		t.Fatalf("Content-Disposition = %q", disposition)
++	}
++}
++
++func TestServeUserFileAllowsDetectedMediaOnlyWithMediaPolicy(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "video.mp4")
++	data := make([]byte, 32)
++	binary.BigEndian.PutUint32(data[:4], uint32(len(data)))
++	copy(data[4:8], "ftyp")
++	copy(data[8:12], "mp42")
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	imagePolicy := httptest.NewRecorder()
++	serveUserFile(imagePolicy, httptest.NewRequest(http.MethodGet, "/", nil), path, userFilesInlineImages)
++	if imagePolicy.Header().Get("Content-Type") != "application/octet-stream" {
++		t.Fatalf("image-only policy returned %q for video", imagePolicy.Header().Get("Content-Type"))
++	}
++
++	mediaPolicy := httptest.NewRecorder()
++	serveUserFile(mediaPolicy, httptest.NewRequest(http.MethodGet, "/", nil), path, userFilesInlineMedia)
++	if mediaPolicy.Header().Get("Content-Type") != "video/mp4" {
++		t.Fatalf("media policy returned %q for video", mediaPolicy.Header().Get("Content-Type"))
++	}
++}
+diff --git a/backend/internal/handler/user_handler.go b/backend/internal/handler/user_handler.go
+index 8b53c9a..24aeee6 100644
+--- a/backend/internal/handler/user_handler.go
++++ b/backend/internal/handler/user_handler.go
+@@ -2,6 +2,7 @@ package handler
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"strconv"
+ 
+@@ -50,6 +51,10 @@ func (h *UserHandler) Create(w http.ResponseWriter, r *http.Request) {
+ 
+ 	user, err := h.userService.Create(&req)
+ 	if err != nil {
++		if errors.Is(err, service.ErrInvalidPassword) {
++			http.Error(w, err.Error(), http.StatusBadRequest)
++			return
++		}
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
+@@ -149,6 +154,10 @@ func (h *UserHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	if err := h.userService.ResetPassword(id, req.Password); err != nil {
++		if errors.Is(err, service.ErrInvalidPassword) {
++			http.Error(w, err.Error(), http.StatusBadRequest)
++			return
++		}
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
+diff --git a/backend/internal/middleware/auth.go b/backend/internal/middleware/auth.go
+index 4757446..cac9597 100644
+--- a/backend/internal/middleware/auth.go
++++ b/backend/internal/middleware/auth.go
+@@ -8,21 +8,25 @@ import (
+ 	"time"
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/service"
++	"github.com/go-chi/chi/v5"
+ )
+ 
+ type contextKey string
+ 
+ const (
+-	UserIDKey contextKey = "user_id"
++	UserIDKey            contextKey = "user_id"
++	AssetTokenCookieName            = "akmd_asset_token"
+ )
+ 
+ type AuthMiddleware struct {
+-	authService *service.AuthService
++	authService  *service.AuthService
++	spaceService *service.SpaceService
+ }
+ 
+-func NewAuthMiddleware(authService *service.AuthService) *AuthMiddleware {
++func NewAuthMiddleware(authService *service.AuthService, spaceService *service.SpaceService) *AuthMiddleware {
+ 	return &AuthMiddleware{
+-		authService: authService,
++		authService:  authService,
++		spaceService: spaceService,
+ 	}
+ }
+ 
+@@ -106,6 +110,134 @@ func (m *AuthMiddleware) RequireAdmin(next http.Handler) http.Handler {
+ 	})
+ }
+ 
++// RequireSpaceReadAccess allows space members and global administrators to
++// read space metadata and member lists. It must run after RequireAuth.
++func (m *AuthMiddleware) RequireSpaceReadAccess(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID := GetUserID(r)
++		if userID == 0 {
++			http.Error(w, "Authorization header required", http.StatusUnauthorized)
++			return
++		}
++
++		if !m.authorizeSpaceRead(w, r, userID) {
++			return
++		}
++
++		next.ServeHTTP(w, r)
++	})
++}
++
++// RequireSpaceAssetAccess authenticates browser asset requests with either a
++// Bearer access token or the dedicated HttpOnly asset cookie.
++func (m *AuthMiddleware) RequireSpaceAssetAccess(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID, ok := m.assetRequestUserID(r)
++		if !ok {
++			http.Error(w, "Invalid or missing asset credentials", http.StatusUnauthorized)
++			return
++		}
++		if !m.authorizeSpaceRead(w, r, userID) {
++			return
++		}
++
++		w.Header().Set("Cache-Control", "private, max-age=3600")
++		ctx := context.WithValue(r.Context(), UserIDKey, userID)
++		next.ServeHTTP(w, r.WithContext(ctx))
++	})
++}
++
++// RequireUserAssetAccess authenticates user-owned media through the dedicated
++// HttpOnly asset cookie or a Bearer token.
++func (m *AuthMiddleware) RequireUserAssetAccess(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID, ok := m.assetRequestUserID(r)
++		if !ok {
++			http.Error(w, "Invalid or missing asset credentials", http.StatusUnauthorized)
++			return
++		}
++		ctx := context.WithValue(r.Context(), UserIDKey, userID)
++		next.ServeHTTP(w, r.WithContext(ctx))
++	})
++}
++
++func (m *AuthMiddleware) authorizeSpaceRead(w http.ResponseWriter, r *http.Request, userID int) bool {
++	slug := chi.URLParam(r, "slug")
++	if slug == "" {
++		http.Error(w, "Space slug required", http.StatusBadRequest)
++		return false
++	}
++
++	space, err := m.spaceService.GetBySlug(slug)
++	if err != nil {
++		http.Error(w, "Space not found", http.StatusNotFound)
++		return false
++	}
++	if m.spaceService.IsSpaceMember(space.ID, userID) {
++		return true
++	}
++
++	user, err := m.authService.Me(userID)
++	if err != nil || user.Role != "admin" {
++		http.Error(w, "Access denied", http.StatusForbidden)
++		return false
++	}
++	return true
++}
++
++func (m *AuthMiddleware) assetRequestUserID(r *http.Request) (int, bool) {
++	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
++		parts := strings.SplitN(authHeader, " ", 2)
++		if len(parts) != 2 || parts[0] != "Bearer" {
++			return 0, false
++		}
++		userID, err := m.authService.VerifyToken(parts[1])
++		return userID, err == nil
++	}
++
++	cookie, err := r.Cookie(AssetTokenCookieName)
++	if err != nil || cookie.Value == "" {
++		return 0, false
++	}
++	userID, err := m.authService.VerifyRefreshToken(cookie.Value)
++	return userID, err == nil
++}
++
++// RequireSpaceEditAccess allows space editors and space administrators to
++// change space content. It must run after RequireAuth.
++func (m *AuthMiddleware) RequireSpaceEditAccess(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		userID := GetUserID(r)
++		if userID == 0 {
++			http.Error(w, "Authorization header required", http.StatusUnauthorized)
++			return
++		}
++
++		slug := chi.URLParam(r, "slug")
++		if slug == "" {
++			http.Error(w, "Space slug required", http.StatusBadRequest)
++			return
++		}
++
++		space, err := m.spaceService.GetBySlug(slug)
++		if err != nil {
++			http.Error(w, "Space not found", http.StatusNotFound)
++			return
++		}
++		role, ok := m.spaceService.MemberRole(space.ID, userID)
++		if !ok {
++			http.Error(w, "Access denied", http.StatusForbidden)
++			return
++		}
++		if role != "editor" && role != "admin" {
++			http.Error(w, "Read only", http.StatusForbidden)
++			return
++		}
++
++		next.ServeHTTP(w, r)
++	})
++}
++
+ func GetUserID(r *http.Request) int {
+ 	if userID, ok := r.Context().Value(UserIDKey).(int); ok {
+ 		return userID
+diff --git a/backend/internal/middleware/security_headers.go b/backend/internal/middleware/security_headers.go
+new file mode 100644
+index 0000000..cf1f5a2
+--- /dev/null
++++ b/backend/internal/middleware/security_headers.go
+@@ -0,0 +1,37 @@
++package middleware
++
++import (
++	"net/http"
++	"strings"
++)
++
++const contentSecurityPolicy = "default-src 'self'; " +
++	"script-src 'self'; " +
++	"style-src 'self' 'unsafe-inline'; " +
++	"img-src 'self' data: blob: https:; " +
++	"font-src 'self' data:; " +
++	"media-src 'self' blob: https:; " +
++	"connect-src 'self' ws: wss:; " +
++	"worker-src 'self' blob:; " +
++	"frame-src 'self'; " +
++	"frame-ancestors 'self'; " +
++	"object-src 'none'; " +
++	"base-uri 'self'; " +
++	"form-action 'self'; " +
++	"manifest-src 'self'"
++
++func SecurityHeaders(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		header := w.Header()
++		header.Set("Content-Security-Policy", contentSecurityPolicy)
++		header.Set("X-Content-Type-Options", "nosniff")
++		header.Set("X-Frame-Options", "SAMEORIGIN")
++		header.Set("Referrer-Policy", "strict-origin-when-cross-origin")
++		header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
++		header.Set("Cross-Origin-Resource-Policy", "same-origin")
++		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
++			header.Set("Strict-Transport-Security", "max-age=31536000")
++		}
++		next.ServeHTTP(w, r)
++	})
++}
+diff --git a/backend/internal/middleware/security_headers_test.go b/backend/internal/middleware/security_headers_test.go
+new file mode 100644
+index 0000000..97fd52f
+--- /dev/null
++++ b/backend/internal/middleware/security_headers_test.go
+@@ -0,0 +1,43 @@
++package middleware
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestSecurityHeaders(t *testing.T) {
++	handler := SecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	}))
++
++	request := httptest.NewRequest(http.MethodGet, "/api/healthz", nil)
++	recorder := httptest.NewRecorder()
++	handler.ServeHTTP(recorder, request)
++
++	expected := map[string]string{
++		"X-Content-Type-Options":       "nosniff",
++		"X-Frame-Options":              "SAMEORIGIN",
++		"Referrer-Policy":              "strict-origin-when-cross-origin",
++		"Cross-Origin-Resource-Policy": "same-origin",
++	}
++	for name, value := range expected {
++		if got := recorder.Header().Get(name); got != value {
++			t.Errorf("%s = %q, want %q", name, got, value)
++		}
++	}
++	if recorder.Header().Get("Content-Security-Policy") == "" {
++		t.Error("Content-Security-Policy is missing")
++	}
++	if recorder.Header().Get("Strict-Transport-Security") != "" {
++		t.Error("HSTS must not be sent for plain HTTP")
++	}
++
++	request = httptest.NewRequest(http.MethodGet, "/api/healthz", nil)
++	request.Header.Set("X-Forwarded-Proto", "https")
++	recorder = httptest.NewRecorder()
++	handler.ServeHTTP(recorder, request)
++	if recorder.Header().Get("Strict-Transport-Security") == "" {
++		t.Error("HSTS is missing for HTTPS requests")
++	}
++}
+diff --git a/backend/internal/repository/db.go b/backend/internal/repository/db.go
+index fa95e9e..e815df4 100644
+--- a/backend/internal/repository/db.go
++++ b/backend/internal/repository/db.go
+@@ -10,7 +10,7 @@ import (
+ 	_ "github.com/mattn/go-sqlite3"
+ )
+ 
+-const CurrentSchemaVersion = 1
++const CurrentSchemaVersion = 2
+ 
+ type DB struct {
+ 	*sql.DB
+@@ -56,6 +56,17 @@ func (db *DB) migrate() error {
+ 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+ 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+ 		)`,
++		`CREATE TABLE IF NOT EXISTS auth_sessions (
++			id INTEGER PRIMARY KEY AUTOINCREMENT,
++			session_id TEXT NOT NULL UNIQUE,
++			user_id INTEGER NOT NULL,
++			expires_at INTEGER NOT NULL,
++			revoked_at INTEGER,
++			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
++			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
++		)`,
++		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions(user_id)`,
++		`CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at ON auth_sessions(expires_at)`,
+ 		`CREATE TABLE IF NOT EXISTS spaces (
+ 			id INTEGER PRIMARY KEY AUTOINCREMENT,
+ 			name TEXT NOT NULL,
+diff --git a/backend/internal/repository/session_repo.go b/backend/internal/repository/session_repo.go
+new file mode 100644
+index 0000000..67012c5
+--- /dev/null
++++ b/backend/internal/repository/session_repo.go
+@@ -0,0 +1,78 @@
++package repository
++
++import (
++	"database/sql"
++	"errors"
++	"fmt"
++	"time"
++)
++
++type SessionRepository struct {
++	db *DB
++}
++
++func NewSessionRepository(db *DB) *SessionRepository {
++	return &SessionRepository{db: db}
++}
++
++func (r *SessionRepository) Create(sessionID string, userID int, expiresAt time.Time) error {
++	now := time.Now().Unix()
++	if _, err := r.db.Exec(
++		`DELETE FROM auth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
++		now,
++		now-24*60*60,
++	); err != nil {
++		return fmt.Errorf("clean expired sessions: %w", err)
++	}
++	if _, err := r.db.Exec(
++		`INSERT INTO auth_sessions (session_id, user_id, expires_at) VALUES (?, ?, ?)`,
++		sessionID,
++		userID,
++		expiresAt.Unix(),
++	); err != nil {
++		return fmt.Errorf("create session: %w", err)
++	}
++	return nil
++}
++
++func (r *SessionRepository) IsActive(sessionID string, userID int, now time.Time) (bool, error) {
++	var active int
++	err := r.db.QueryRow(
++		`SELECT 1
++		 FROM auth_sessions s
++		 JOIN users u ON u.id = s.user_id
++		 WHERE s.session_id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?`,
++		sessionID,
++		userID,
++		now.Unix(),
++	).Scan(&active)
++	if err != nil {
++		if errors.Is(err, sql.ErrNoRows) {
++			return false, nil
++		}
++		return false, fmt.Errorf("check session: %w", err)
++	}
++	return active == 1, nil
++}
++
++func (r *SessionRepository) Revoke(sessionID string) error {
++	if _, err := r.db.Exec(
++		`UPDATE auth_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL`,
++		time.Now().Unix(),
++		sessionID,
++	); err != nil {
++		return fmt.Errorf("revoke session: %w", err)
++	}
++	return nil
++}
++
++func (r *SessionRepository) RevokeByUser(userID int) error {
++	if _, err := r.db.Exec(
++		`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
++		time.Now().Unix(),
++		userID,
++	); err != nil {
++		return fmt.Errorf("revoke user sessions: %w", err)
++	}
++	return nil
++}
+diff --git a/backend/internal/service/auth_service.go b/backend/internal/service/auth_service.go
+index d2b962c..44268ce 100644
+--- a/backend/internal/service/auth_service.go
++++ b/backend/internal/service/auth_service.go
+@@ -3,48 +3,79 @@ package service
+ import (
+ 	"errors"
+ 	"fmt"
++	"strings"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	"github.com/alwaysking/akmdlibrary/internal/model"
+ 	"github.com/alwaysking/akmdlibrary/internal/repository"
+ 	"github.com/golang-jwt/jwt/v5"
++	"github.com/google/uuid"
+ 	"golang.org/x/crypto/bcrypt"
+ )
+ 
++var (
++	ErrInvalidPassword    = errors.New("password must be 10-72 bytes and cannot be blank")
++	ErrInvalidCredentials = errors.New("invalid credentials")
++)
++
++const (
++	minimumPasswordRunes = 10
++	maximumPasswordBytes = 72
++	accessTokenTTL       = time.Hour
++	sessionTTL           = 24 * time.Hour
++	rememberSessionTTL   = 30 * 24 * time.Hour
++)
++
+ type AuthService struct {
+-	userRepo  *repository.UserRepository
+-	jwtSecret string
++	userRepo    *repository.UserRepository
++	sessionRepo *repository.SessionRepository
++	jwtSecret   string
+ }
+ 
+-func NewAuthService(userRepo *repository.UserRepository, jwtSecret string) *AuthService {
++func NewAuthService(
++	userRepo *repository.UserRepository,
++	sessionRepo *repository.SessionRepository,
++	jwtSecret string,
++) *AuthService {
+ 	return &AuthService{
+-		userRepo:  userRepo,
+-		jwtSecret: jwtSecret,
++		userRepo:    userRepo,
++		sessionRepo: sessionRepo,
++		jwtSecret:   jwtSecret,
+ 	}
+ }
+ 
+-func (s *AuthService) Login(username, password string) (*model.LoginResponse, error) {
++func (s *AuthService) Login(username, password string, rememberMe bool) (*model.LoginResponse, string, time.Duration, error) {
+ 	user, err := s.userRepo.GetByUsername(username)
+ 	if err != nil {
+-		return nil, errors.New("invalid credentials")
++		return nil, "", 0, ErrInvalidCredentials
+ 	}
+ 
+ 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+-		return nil, errors.New("invalid credentials")
++		return nil, "", 0, ErrInvalidCredentials
++	}
++
++	ttl := sessionTTL
++	if rememberMe {
++		ttl = rememberSessionTTL
++	}
++	sessionID := uuid.NewString()
++	if err := s.sessionRepo.Create(sessionID, user.ID, time.Now().Add(ttl)); err != nil {
++		return nil, "", 0, fmt.Errorf("create session: %w", err)
+ 	}
+ 
+-	token, err := s.GenerateAccessToken(user.ID)
++	accessToken, err := s.generateToken(user.ID, sessionID, "access", accessTokenTTL)
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to generate token: %w", err)
++		return nil, "", 0, fmt.Errorf("generate access token: %w", err)
++	}
++	refreshToken, err := s.generateToken(user.ID, sessionID, "refresh", ttl)
++	if err != nil {
++		return nil, "", 0, fmt.Errorf("generate refresh token: %w", err)
+ 	}
+ 
+ 	// Don't return password hash
+ 	user.PasswordHash = ""
+-
+-	return &model.LoginResponse{
+-		Token: token,
+-		User:  user,
+-	}, nil
++	return &model.LoginResponse{Token: accessToken, User: user}, refreshToken, ttl, nil
+ }
+ 
+ func (s *AuthService) Me(userID int) (*model.User, error) {
+@@ -55,92 +86,69 @@ func (s *AuthService) Me(userID int) (*model.User, error) {
+ 
+ 	// Don't return password hash
+ 	user.PasswordHash = ""
+-
+ 	return user, nil
+ }
+ 
+-func (s *AuthService) GenerateAccessToken(userID int) (string, error) {
++func (s *AuthService) generateToken(userID int, sessionID, tokenType string, ttl time.Duration) (string, error) {
+ 	claims := jwt.MapClaims{
+-		"user_id": userID,
+-		"type":    "access",
+-		"exp":     time.Now().Add(time.Hour).Unix(),
++		"user_id":    userID,
++		"session_id": sessionID,
++		"type":       tokenType,
++		"exp":        time.Now().Add(ttl).Unix(),
+ 	}
+-
+ 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+-
+ 	return token.SignedString([]byte(s.jwtSecret))
+ }
+ 
+-func (s *AuthService) GenerateRefreshToken(userID int, rememberMe bool) (string, time.Duration, error) {
+-	ttl := 24 * time.Hour
+-	if rememberMe {
+-		ttl = 30 * 24 * time.Hour
+-	}
+-
+-	claims := jwt.MapClaims{
+-		"user_id": userID,
+-		"type":    "refresh",
+-		"exp":     time.Now().Add(ttl).Unix(),
+-	}
+-
+-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+-	tokenString, err := token.SignedString([]byte(s.jwtSecret))
+-	if err != nil {
+-		return "", 0, err
+-	}
++func (s *AuthService) VerifyToken(tokenString string) (int, error) {
++	userID, _, err := s.verifyToken(tokenString, "access")
++	return userID, err
++}
+ 
+-	return tokenString, ttl, nil
++func (s *AuthService) VerifyRefreshToken(tokenString string) (int, error) {
++	userID, _, err := s.verifyToken(tokenString, "refresh")
++	return userID, err
+ }
+ 
+-func (s *AuthService) VerifyToken(tokenString string) (int, error) {
++func (s *AuthService) verifyToken(tokenString, expectedType string) (int, string, error) {
+ 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
++		if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+ 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+ 		}
+ 		return []byte(s.jwtSecret), nil
+ 	})
+-
+ 	if err != nil {
+-		return 0, err
++		return 0, "", err
+ 	}
+ 
+-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
+-		tokenType, _ := claims["type"].(string)
+-		// Accept legacy tokens without a type claim so existing sessions are not
+-		// forced out immediately after deployment.
+-		if tokenType != "" && tokenType != "access" {
+-			return 0, errors.New("invalid token type")
+-		}
+-		return userIDFromClaims(claims)
++	claims, ok := token.Claims.(jwt.MapClaims)
++	if !ok || !token.Valid {
++		return 0, "", errors.New("invalid token")
+ 	}
+-
+-	return 0, errors.New("invalid token")
+-}
+-
+-func (s *AuthService) VerifyRefreshToken(tokenString string) (int, error) {
+-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+-		}
+-		return []byte(s.jwtSecret), nil
+-	})
+-
++	tokenType, _ := claims["type"].(string)
++	if tokenType != expectedType {
++		return 0, "", errors.New("invalid token type")
++	}
++	userID, err := userIDFromClaims(claims)
+ 	if err != nil {
+-		return 0, err
++		return 0, "", err
+ 	}
+-
+-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
+-		if tokenType, _ := claims["type"].(string); tokenType != "refresh" {
+-			return 0, errors.New("invalid token type")
+-		}
+-		return userIDFromClaims(claims)
++	sessionID, _ := claims["session_id"].(string)
++	if sessionID == "" {
++		return 0, "", errors.New("missing session_id")
+ 	}
+-
+-	return 0, errors.New("invalid token")
++	active, err := s.sessionRepo.IsActive(sessionID, userID, time.Now())
++	if err != nil {
++		return 0, "", err
++	}
++	if !active {
++		return 0, "", errors.New("session revoked")
++	}
++	return userID, sessionID, nil
+ }
+ 
+ func (s *AuthService) Refresh(refreshToken string) (*model.LoginResponse, error) {
+-	userID, err := s.VerifyRefreshToken(refreshToken)
++	userID, sessionID, err := s.verifyToken(refreshToken, "refresh")
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -149,16 +157,31 @@ func (s *AuthService) Refresh(refreshToken string) (*model.LoginResponse, error)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	token, err := s.generateToken(userID, sessionID, "access", accessTokenTTL)
++	if err != nil {
++		return nil, fmt.Errorf("generate access token: %w", err)
++	}
++	return &model.LoginResponse{Token: token, User: user}, nil
++}
++
++func (s *AuthService) RevokeAccessToken(token string) error {
++	_, sessionID, err := s.verifyToken(token, "access")
++	if err != nil {
++		return err
++	}
++	return s.sessionRepo.Revoke(sessionID)
++}
+ 
+-	token, err := s.GenerateAccessToken(userID)
++func (s *AuthService) RevokeRefreshToken(token string) error {
++	_, sessionID, err := s.verifyToken(token, "refresh")
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to generate token: %w", err)
++		return err
+ 	}
++	return s.sessionRepo.Revoke(sessionID)
++}
+ 
+-	return &model.LoginResponse{
+-		Token: token,
+-		User:  user,
+-	}, nil
++func (s *AuthService) RevokeUserSessions(userID int) error {
++	return s.sessionRepo.RevokeByUser(userID)
+ }
+ 
+ func userIDFromClaims(claims jwt.MapClaims) (int, error) {
+@@ -169,7 +192,19 @@ func userIDFromClaims(claims jwt.MapClaims) (int, error) {
+ 	return int(userIDValue), nil
+ }
+ 
++func ValidatePassword(password string) error {
++	if strings.TrimSpace(password) == "" ||
++		utf8.RuneCountInString(password) < minimumPasswordRunes ||
++		len(password) > maximumPasswordBytes {
++		return ErrInvalidPassword
++	}
++	return nil
++}
++
+ func (s *AuthService) HashPassword(password string) (string, error) {
++	if err := ValidatePassword(password); err != nil {
++		return "", err
++	}
+ 	bytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+ 	return string(bytes), err
+ }
+@@ -182,11 +217,13 @@ func (s *AuthService) UpdateProfile(userID int, displayName, avatarURL *string)
+ }
+ 
+ func (s *AuthService) ChangePassword(userID int, oldPassword, newPassword string) error {
++	if err := ValidatePassword(newPassword); err != nil {
++		return err
++	}
+ 	user, err := s.userRepo.GetByID(userID)
+ 	if err != nil {
+ 		return errors.New("user not found")
+ 	}
+-
+ 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(oldPassword)); err != nil {
+ 		return errors.New("old password is incorrect")
+ 	}
+@@ -195,6 +232,8 @@ func (s *AuthService) ChangePassword(userID int, oldPassword, newPassword string
+ 	if err != nil {
+ 		return fmt.Errorf("failed to hash password: %w", err)
+ 	}
+-
+-	return s.userRepo.UpdatePassword(userID, string(hash))
++	if err := s.userRepo.UpdatePassword(userID, string(hash)); err != nil {
++		return err
++	}
++	return s.sessionRepo.RevokeByUser(userID)
+ }
+diff --git a/backend/internal/service/auth_service_test.go b/backend/internal/service/auth_service_test.go
+new file mode 100644
+index 0000000..143dbe9
+--- /dev/null
++++ b/backend/internal/service/auth_service_test.go
+@@ -0,0 +1,113 @@
++package service
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/repository"
++)
++
++func newAuthServiceForTest(t *testing.T) *AuthService {
++	t.Helper()
++	db, err := repository.NewDB(t.TempDir())
++	if err != nil {
++		t.Fatalf("create database: %v", err)
++	}
++	t.Cleanup(func() {
++		if err := db.Close(); err != nil {
++			t.Errorf("close database: %v", err)
++		}
++	})
++	userRepo := repository.NewUserRepository(db)
++	sessionRepo := repository.NewSessionRepository(db)
++	return NewAuthService(userRepo, sessionRepo, "auth-service-test-secret")
++}
++
++func TestSessionRevocationInvalidatesAccessAndRefreshTokens(t *testing.T) {
++	authService := newAuthServiceForTest(t)
++	response, refreshToken, _, err := authService.Login("admin", "admin123", false)
++	if err != nil {
++		t.Fatalf("login: %v", err)
++	}
++	if _, err := authService.VerifyToken(response.Token); err != nil {
++		t.Fatalf("access token should be active: %v", err)
++	}
++
++	if err := authService.RevokeAccessToken(response.Token); err != nil {
++		t.Fatalf("revoke access token: %v", err)
++	}
++	if _, err := authService.VerifyToken(response.Token); err == nil {
++		t.Fatal("revoked access token was accepted")
++	}
++	if _, err := authService.VerifyRefreshToken(refreshToken); err == nil {
++		t.Fatal("refresh token for the same revoked session was accepted")
++	}
++
++	response, refreshToken, _, err = authService.Login("admin", "admin123", false)
++	if err != nil {
++		t.Fatalf("second login: %v", err)
++	}
++	if err := authService.RevokeRefreshToken(refreshToken); err != nil {
++		t.Fatalf("revoke refresh token: %v", err)
++	}
++	if _, err := authService.VerifyToken(response.Token); err == nil {
++		t.Fatal("access token for the revoked refresh session was accepted")
++	}
++}
++
++func TestPasswordChangeValidatesInputAndRevokesAllSessions(t *testing.T) {
++	authService := newAuthServiceForTest(t)
++	first, _, _, err := authService.Login("admin", "admin123", false)
++	if err != nil {
++		t.Fatalf("first login: %v", err)
++	}
++	second, _, _, err := authService.Login("admin", "admin123", true)
++	if err != nil {
++		t.Fatalf("second login: %v", err)
++	}
++
++	if err := authService.ChangePassword(1, "admin123", "short"); !errors.Is(err, ErrInvalidPassword) {
++		t.Fatalf("weak password error = %v, want ErrInvalidPassword", err)
++	}
++	if err := authService.ChangePassword(1, "admin123", "new-password-123"); err != nil {
++		t.Fatalf("change password: %v", err)
++	}
++	for _, token := range []string{first.Token, second.Token} {
++		if _, err := authService.VerifyToken(token); err == nil {
++			t.Fatal("session survived password change")
++		}
++	}
++	if _, _, _, err := authService.Login("admin", "admin123", false); !errors.Is(err, ErrInvalidCredentials) {
++		t.Fatalf("old password login error = %v, want ErrInvalidCredentials", err)
++	}
++	if _, _, _, err := authService.Login("admin", "new-password-123", false); err != nil {
++		t.Fatalf("new password login failed: %v", err)
++	}
++}
++
++func TestUserResetAndDeleteRevokeSessions(t *testing.T) {
++	authService := newAuthServiceForTest(t)
++	userService := NewUserService(authService.userRepo, authService)
++
++	first, _, _, err := authService.Login("admin", "admin123", false)
++	if err != nil {
++		t.Fatalf("login before reset: %v", err)
++	}
++	if err := userService.ResetPassword(1, "reset-password-123"); err != nil {
++		t.Fatalf("reset password: %v", err)
++	}
++	if _, err := authService.VerifyToken(first.Token); err == nil {
++		t.Fatal("session survived administrator password reset")
++	}
++
++	second, _, _, err := authService.Login("admin", "reset-password-123", false)
++	if err != nil {
++		t.Fatalf("login after reset: %v", err)
++	}
++	if err := userService.Delete(1); err != nil {
++		t.Fatalf("delete user: %v", err)
++	}
++	if _, err := authService.VerifyToken(second.Token); err == nil {
++		t.Fatal("session survived user deletion")
++	}
++}
+diff --git a/backend/internal/service/claude/config.go b/backend/internal/service/claude/config.go
+index 7fb1d41..6f256f5 100644
+--- a/backend/internal/service/claude/config.go
++++ b/backend/internal/service/claude/config.go
+@@ -99,6 +99,11 @@ func (s *ConfigStore) Save(cfg *AdminConfig) error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
++	// System and network tools are intentionally not configurable. Keep the
++	// persisted shape for backwards compatibility, but never preserve a value
++	// that implies those tools can be enabled.
++	cfg.ToolConfig = ToolConfig{}
++
+ 	// settings.json
+ 	raw, err := json.MarshalIndent(cfg.SettingsJSON, "", "  ")
+ 	if err != nil {
+diff --git a/backend/internal/service/claude/permission.go b/backend/internal/service/claude/permission.go
+index 810c5b9..f67f0f5 100644
+--- a/backend/internal/service/claude/permission.go
++++ b/backend/internal/service/claude/permission.go
+@@ -1,6 +1,7 @@
+ package claude
+ 
+ import (
++	"os"
+ 	"path/filepath"
+ 	"strings"
+ )
+@@ -25,29 +26,17 @@ type PermissionResult struct {
+ // Check 实施权限判断。
+ func Check(in PermissionInput) PermissionResult {
+ 	switch in.ToolName {
+-	case "Bash":
+-		if !in.ToolConfig.AllowBash {
+-			return PermissionResult{Allowed: false, Reason: "Bash 工具已被全局禁用"}
+-		}
+-		return PermissionResult{Allowed: true}
+-
+-	case "WebSearch", "WebFetch":
+-		if !in.ToolConfig.AllowWeb {
+-			return PermissionResult{Allowed: false, Reason: "网络工具已被全局禁用"}
+-		}
+-		return PermissionResult{Allowed: true}
+-
+ 	case "Read", "Glob", "Grep":
+-		rawPath := extractReadPath(in.ToolName, in.ToolInput)
+-		if rawPath == "" {
+-			return PermissionResult{Allowed: true} // 没有路径字段（罕见），不阻断
++		rawPath, valid := extractReadPath(in.ToolName, in.ToolInput)
++		if !valid {
++			return PermissionResult{Allowed: false, Reason: "路径参数试图访问当前空间之外"}
+ 		}
+ 		// Read 工具额外允许访问当前 session 的附件目录（图片/文件附件存放在这里）
+-		if in.AttachDir != "" && isPathInside(rawPath, in.AttachDir) {
++		if filepath.IsAbs(rawPath) && in.AttachDir != "" && isPathInsideResolved(rawPath, in.AttachDir) {
+ 			return PermissionResult{Allowed: true, Path: rawPath}
+ 		}
+-		if !isPathInside(rawPath, in.SpaceDir) {
+-			return PermissionResult{Allowed: false, Reason: "路径不在当前空间范围内: " + rawPath, Path: rawPath}
++		if !isAllowedDocumentPath(rawPath, in.SpaceDir, in.ToolName != "Read") {
++			return PermissionResult{Allowed: false, Reason: "路径不是允许访问的文档内容: " + rawPath, Path: rawPath}
+ 		}
+ 		return PermissionResult{Allowed: true, Path: rawPath}
+ 
+@@ -59,56 +48,154 @@ func Check(in PermissionInput) PermissionResult {
+ 		if rawPath == "" {
+ 			return PermissionResult{Allowed: false, Reason: "缺少 file_path 参数"}
+ 		}
+-		if !isPathInsideSpace(rawPath, in.SpaceDir) {
+-			return PermissionResult{Allowed: false, Reason: "路径不在当前空间范围内: " + rawPath, Path: rawPath}
++		if !isAllowedDocumentPath(rawPath, in.SpaceDir, false) {
++			return PermissionResult{Allowed: false, Reason: "路径不是允许写入的文档内容: " + rawPath, Path: rawPath}
+ 		}
+ 		return PermissionResult{Allowed: true, Path: rawPath}
+ 
+-	default:
+-		// TodoWrite、Task 等无副作用工具一律 allow
++	case "TodoWrite":
+ 		return PermissionResult{Allowed: true}
++
++	default:
++		return PermissionResult{Allowed: false, Reason: "Claude 仅允许访问当前空间内的文档工具"}
+ 	}
+ }
+ 
+ // extractReadPath 从 Read/Glob/Grep 的 input 里抽出要校验的路径字段。
+-func extractReadPath(toolName string, input map[string]any) string {
++func extractReadPath(toolName string, input map[string]any) (string, bool) {
+ 	if input == nil {
+-		return ""
++		return "", false
+ 	}
+ 	// Read: file_path
+-	if v, ok := input["file_path"].(string); ok && v != "" {
+-		return v
++	if toolName == "Read" {
++		rawPath, _ := input["file_path"].(string)
++		return rawPath, rawPath != ""
+ 	}
+-	// Glob: pattern（用 pattern 的目录部分校验）；Grep: path 或 cwd
+-	if v, ok := input["path"].(string); ok && v != "" {
+-		return v
++
++	// Grep may include a separate file filter. It is resolved relative to the
++	// search path, so reject traversal before that path is handed to the tool.
++	if toolName == "Grep" {
++		if glob, _ := input["glob"].(string); pathPatternEscapes(glob) {
++			return "", false
++		}
+ 	}
+-	if v, ok := input["cwd"].(string); ok && v != "" {
+-		return v
++	if pattern, _ := input["pattern"].(string); toolName == "Glob" && pathPatternEscapes(pattern) {
++		return "", false
+ 	}
+-	return ""
++
++	for _, key := range []string{"path", "cwd"} {
++		if rawPath, _ := input[key].(string); rawPath != "" {
++			return rawPath, true
++		}
++	}
++	return ".", true
+ }
+ 
+-// isPathInsideSpace 判断 rawPath（可能是相对/绝对路径）解析后是否落在 spaceDir 内。
+-// 不跟随 symlink（symlink 可能逃逸到 space 外）。
+-func isPathInsideSpace(rawPath, spaceDir string) bool {
+-	return isPathInside(rawPath, spaceDir)
++// isPathInsideResolved 解析所有已存在的路径组件和符号链接，再判断目标是否
++// 仍在 base 内。目标尚不存在时解析最近的父目录，阻止经由符号链接创建越界文件。
++func isPathInsideResolved(rawPath, base string) bool {
++	_, _, ok := resolvePathInsideBase(rawPath, base)
++	return ok
+ }
+ 
+-// isPathInside 是 isPathInsideSpace 的通用版本，把 rawPath 解析到 base 后判断是否落在 base 内。
+-// 如果 rawPath 是相对路径，按 base 解析（与 cwd 无关，base 一般是 SpaceDir 或 AttachDir）。
+-func isPathInside(rawPath, base string) bool {
+-	if rawPath == "" || base == "" {
++func resolvePathInsideBase(rawPath, base string) (string, string, bool) {
++	if rawPath == "" || base == "" || strings.IndexByte(rawPath, 0) >= 0 {
++		return "", "", false
++	}
++	realBase, err := filepath.EvalSymlinks(base)
++	if err != nil {
++		return "", "", false
++	}
++
++	target := rawPath
++	if !filepath.IsAbs(target) {
++		target = filepath.Join(realBase, target)
++	}
++	target = filepath.Clean(target)
++
++	existing := target
++	tail := make([]string, 0)
++	for {
++		_, err := os.Lstat(existing)
++		if err == nil {
++			break
++		}
++		if !os.IsNotExist(err) {
++			return "", "", false
++		}
++		parent := filepath.Dir(existing)
++		if parent == existing {
++			return "", "", false
++		}
++		tail = append([]string{filepath.Base(existing)}, tail...)
++		existing = parent
++	}
++
++	resolved, err := filepath.EvalSymlinks(existing)
++	if err != nil {
++		return "", "", false
++	}
++	candidate := resolved
++	for _, part := range tail {
++		candidate = filepath.Join(candidate, part)
++	}
++	if !pathWithinResolved(candidate, realBase) {
++		return "", "", false
++	}
++	return filepath.Clean(candidate), filepath.Clean(realBase), true
++}
++
++func isAllowedDocumentPath(rawPath, base string, allowRoot bool) bool {
++	resolved, realBase, ok := resolvePathInsideBase(rawPath, base)
++	if !ok {
++		return false
++	}
++	relative, err := filepath.Rel(realBase, resolved)
++	if err != nil {
+ 		return false
+ 	}
+-	abs := rawPath
+-	if !filepath.IsAbs(abs) {
+-		abs = filepath.Join(base, abs)
++	if relative == "." {
++		return allowRoot
++	}
++
++	normalized := filepath.ToSlash(relative)
++	for _, part := range strings.Split(normalized, "/") {
++		if part == "" || strings.HasPrefix(part, ".") {
++			return false
++		}
++	}
++	if strings.HasPrefix(normalized, "_files/") || strings.HasPrefix(normalized, "_database/") {
++		return true
++	}
++	if strings.HasPrefix(normalized, "_assets/") && allowRoot {
++		return true
++	}
++	return strings.EqualFold(filepath.Ext(relative), ".md")
++}
++
++func pathWithinResolved(path, base string) bool {
++	path = filepath.Clean(path)
++	base = filepath.Clean(base)
++	if path == base {
++		return true
++	}
++	return strings.HasPrefix(path, base+string(filepath.Separator))
++}
++
++func pathPatternEscapes(pattern string) bool {
++	if pattern == "" {
++		return false
+ 	}
+-	abs = filepath.Clean(abs)
+-	baseClean := filepath.Clean(base)
+-	if abs == baseClean {
++	normalized := strings.ReplaceAll(pattern, "\\", "/")
++	if filepath.IsAbs(pattern) ||
++		strings.HasPrefix(normalized, "/") ||
++		strings.Contains(normalized, "..") {
+ 		return true
+ 	}
+-	return strings.HasPrefix(abs, baseClean+string(filepath.Separator))
++	for _, part := range strings.Split(normalized, "/") {
++		if strings.HasPrefix(part, ".") && part != "." {
++			return true
++		}
++	}
++	return false
+ }
+diff --git a/backend/internal/service/claude/permission_test.go b/backend/internal/service/claude/permission_test.go
+index 7627b68..72c714a 100644
+--- a/backend/internal/service/claude/permission_test.go
++++ b/backend/internal/service/claude/permission_test.go
+@@ -1,138 +1,277 @@
+ package claude
+ 
+ import (
++	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ )
+ 
+-func TestIsPathInsideSpace_AbsoluteInside(t *testing.T) {
+-	if !isPathInsideSpace("/app/docs/demo/note.md", "/app/docs/demo") {
+-		t.Error("absolute path inside space should be allowed")
++func TestCheckReadAndWriteStayInsideSpace(t *testing.T) {
++	spaceDir := t.TempDir()
++	outsideDir := t.TempDir()
++	insideFile := filepath.Join(spaceDir, "note.md")
++	if err := os.WriteFile(insideFile, []byte("inside"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	outsideFile := filepath.Join(outsideDir, "secret.txt")
++	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
++		t.Fatal(err)
+ 	}
+-}
+ 
+-func TestIsPathInsideSpace_RelativeInside(t *testing.T) {
+-	if !isPathInsideSpace("note.md", "/app/docs/demo") {
+-		t.Error("relative path inside space should be allowed")
++	if result := Check(PermissionInput{
++		ToolName:  "Read",
++		ToolInput: map[string]any{"file_path": insideFile},
++		SpaceDir:  spaceDir,
++	}); !result.Allowed {
++		t.Fatalf("inside Read should be allowed: %s", result.Reason)
+ 	}
+-	if !isPathInsideSpace("sub/note.md", "/app/docs/demo") {
+-		t.Error("relative subpath inside space should be allowed")
++	if result := Check(PermissionInput{
++		ToolName:  "Read",
++		ToolInput: map[string]any{"file_path": outsideFile},
++		SpaceDir:  spaceDir,
++	}); result.Allowed {
++		t.Fatal("outside Read should be denied")
+ 	}
+-}
+ 
+-func TestIsPathInsideSpace_ParentEscape(t *testing.T) {
+-	if isPathInsideSpace("../secret/demo.md", "/app/docs/demo") {
+-		t.Error("parent escape should be denied")
++	if result := Check(PermissionInput{
++		ToolName:     "Write",
++		ToolInput:    map[string]any{"file_path": filepath.Join(spaceDir, "new.md")},
++		UserCanWrite: true,
++		SpaceDir:     spaceDir,
++	}); !result.Allowed {
++		t.Fatalf("inside Write should be allowed: %s", result.Reason)
+ 	}
+-	if isPathInsideSpace("/app/docs/other/note.md", "/app/docs/demo") {
+-		t.Error("sibling space should be denied")
++	if result := Check(PermissionInput{
++		ToolName:     "Write",
++		ToolInput:    map[string]any{"file_path": filepath.Join(spaceDir, "new.md")},
++		UserCanWrite: false,
++		SpaceDir:     spaceDir,
++	}); result.Allowed {
++		t.Fatal("viewer Write should be denied")
+ 	}
+ }
+ 
+-func TestIsPathInsideSpace_EdgeCases(t *testing.T) {
+-	// 路径等于 spaceDir 本身（例如 Glob 根）
+-	if !isPathInsideSpace("/app/docs/demo", "/app/docs/demo") {
+-		t.Error("space dir itself should be allowed")
++func TestCheckRejectsSymlinkEscape(t *testing.T) {
++	spaceDir := t.TempDir()
++	outsideDir := t.TempDir()
++	outsideFile := filepath.Join(outsideDir, "secret.txt")
++	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	linkPath := filepath.Join(spaceDir, "escape")
++	if err := os.Symlink(outsideDir, linkPath); err != nil {
++		t.Fatal(err)
+ 	}
+-	// 前缀匹配陷阱：/app/docs/demoX 不应被误判为 /app/docs/demo 子路径
+-	if isPathInsideSpace("/app/docs/demoX/note.md", "/app/docs/demo") {
+-		t.Error("prefix-similar path should be denied (no separator)")
++
++	for _, tool := range []string{"Read", "Write"} {
++		result := Check(PermissionInput{
++			ToolName:     tool,
++			ToolInput:    map[string]any{"file_path": filepath.Join(linkPath, "created.txt")},
++			UserCanWrite: tool == "Write",
++			SpaceDir:     spaceDir,
++		})
++		if result.Allowed {
++			t.Errorf("symlink escape through %s should be denied", tool)
++		}
+ 	}
+ }
+ 
+-func TestCheck_ReadAllowsInsidePath(t *testing.T) {
+-	r := Check(PermissionInput{
+-		ToolName:  "Read",
+-		ToolInput: map[string]any{"file_path": "/app/docs/demo/note.md"},
+-		SpaceDir:  "/app/docs/demo",
+-	})
+-	if !r.Allowed {
+-		t.Errorf("expected allow, got deny: %s", r.Reason)
++func TestCheckDocumentToolAllowlist(t *testing.T) {
++	spaceDir := t.TempDir()
++	for _, toolName := range []string{
++		"Bash",
++		"WebSearch",
++		"WebFetch",
++		"NotebookEdit",
++		"Task",
++		"mcp__filesystem__write_file",
++		"UnknownFutureTool",
++	} {
++		result := Check(PermissionInput{
++			ToolName:     toolName,
++			UserCanWrite: true,
++			SpaceDir:     spaceDir,
++			ToolConfig:   ToolConfig{AllowBash: true, AllowWeb: true},
++		})
++		if result.Allowed {
++			t.Errorf("%s should always be denied", toolName)
++		}
++	}
++	for _, toolName := range []string{"TodoWrite"} {
++		result := Check(PermissionInput{ToolName: toolName, UserCanWrite: true, SpaceDir: spaceDir})
++		if !result.Allowed {
++			t.Errorf("%s should be allowed: %s", toolName, result.Reason)
++		}
+ 	}
+ }
+ 
+-func TestCheck_ReadDeniesOutsidePath(t *testing.T) {
+-	r := Check(PermissionInput{
+-		ToolName:  "Read",
+-		ToolInput: map[string]any{"file_path": "/etc/passwd"},
+-		SpaceDir:  "/app/docs/demo",
+-	})
+-	if r.Allowed {
+-		t.Error("expected deny for path outside space")
++func TestCheckGlobAndGrepCannotEscape(t *testing.T) {
++	spaceDir := t.TempDir()
++	for _, input := range []map[string]any{
++		{"pattern": "../*"},
++		{"pattern": "/etc/*"},
++	} {
++		result := Check(PermissionInput{ToolName: "Glob", ToolInput: input, SpaceDir: spaceDir})
++		if result.Allowed {
++			t.Errorf("escaping Glob input should be denied: %v", input)
++		}
++	}
++	if result := Check(PermissionInput{
++		ToolName:  "Glob",
++		ToolInput: map[string]any{"pattern": "**/*.md", "path": spaceDir},
++		SpaceDir:  spaceDir,
++	}); !result.Allowed {
++		t.Fatalf("normal Glob should be allowed: %s", result.Reason)
++	}
++	if result := Check(PermissionInput{
++		ToolName:  "Grep",
++		ToolInput: map[string]any{"pattern": "secret", "glob": "../../*"},
++		SpaceDir:  spaceDir,
++	}); result.Allowed {
++		t.Fatal("escaping Grep glob should be denied")
+ 	}
+ }
+ 
+-func TestCheck_WriteRequiresPermission(t *testing.T) {
+-	// viewer 写 → 拒
+-	r := Check(PermissionInput{
+-		ToolName:     "Write",
+-		ToolInput:    map[string]any{"file_path": "/app/docs/demo/note.md"},
+-		UserCanWrite: false,
+-		SpaceDir:     "/app/docs/demo",
+-	})
+-	if r.Allowed {
+-		t.Error("viewer write should be denied")
++func TestCheckAttachmentDirectoryIsReadOnlyException(t *testing.T) {
++	spaceDir := t.TempDir()
++	attachDir := t.TempDir()
++	attachment := filepath.Join(attachDir, "image.png")
++	if err := os.WriteFile(attachment, []byte("png"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if result := Check(PermissionInput{
++		ToolName:  "Read",
++		ToolInput: map[string]any{"file_path": attachment},
++		SpaceDir:  spaceDir,
++		AttachDir: attachDir,
++	}); !result.Allowed {
++		t.Fatalf("absolute attachment read should be allowed: %s", result.Reason)
+ 	}
+-	// editor 写空间内 → 许可
+-	r = Check(PermissionInput{
++	if result := Check(PermissionInput{
+ 		ToolName:     "Write",
+-		ToolInput:    map[string]any{"file_path": "/app/docs/demo/note.md"},
++		ToolInput:    map[string]any{"file_path": attachment},
+ 		UserCanWrite: true,
+-		SpaceDir:     "/app/docs/demo",
+-	})
+-	if !r.Allowed {
+-		t.Errorf("editor write inside space should be allowed: %s", r.Reason)
++		SpaceDir:     spaceDir,
++		AttachDir:    attachDir,
++	}); result.Allowed {
++		t.Fatal("attachment directory must be read-only")
+ 	}
+ }
+ 
+-func TestCheck_BashDefault(t *testing.T) {
+-	r := Check(PermissionInput{ToolName: "Bash", ToolConfig: ToolConfig{}})
+-	if r.Allowed {
+-		t.Error("Bash should be denied by default")
++func TestCheckOnlyDocumentContentIsAccessible(t *testing.T) {
++	spaceDir := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(spaceDir, ".git", "hooks"), 0o700); err != nil {
++		t.Fatal(err)
+ 	}
+-	r = Check(PermissionInput{ToolName: "Bash", ToolConfig: ToolConfig{AllowBash: true}})
+-	if !r.Allowed {
+-		t.Error("Bash should be allowed when toggle on")
++	if err := os.WriteFile(filepath.Join(spaceDir, ".git", "config"), []byte("credential"), 0o600); err != nil {
++		t.Fatal(err)
+ 	}
+-}
+-
+-func TestCheck_UnknownToolAllowed(t *testing.T) {
+-	r := Check(PermissionInput{ToolName: "TodoWrite"})
+-	if !r.Allowed {
+-		t.Error("side-effect-free tools should be allowed by default")
++	if err := os.WriteFile(filepath.Join(spaceDir, ".cache.db"), []byte("cache"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.MkdirAll(filepath.Join(spaceDir, "_files"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(spaceDir, "_files", "notes.txt"), []byte("notes"), 0o600); err != nil {
++		t.Fatal(err)
+ 	}
+-}
+ 
+-func TestSpaceDirResolution(t *testing.T) {
+-	// 用 filepath.Join 测试相对路径解析的稳健性
+-	spaceDir := filepath.Clean("/app/docs/demo")
+-	if !isPathInsideSpace(filepath.Join(spaceDir, "a/b.md"), spaceDir) {
+-		t.Error("joined subpath should be inside")
++	for _, path := range []string{
++		filepath.Join(spaceDir, ".git", "config"),
++		filepath.Join(spaceDir, ".cache.db"),
++	} {
++		if result := Check(PermissionInput{
++			ToolName:  "Read",
++			ToolInput: map[string]any{"file_path": path},
++			SpaceDir:  spaceDir,
++		}); result.Allowed {
++			t.Errorf("hidden metadata path should be denied: %s", path)
++		}
++	}
++	if result := Check(PermissionInput{
++		ToolName:     "Write",
++		ToolInput:    map[string]any{"file_path": filepath.Join(spaceDir, ".git", "hooks", "post-checkout")},
++		UserCanWrite: true,
++		SpaceDir:     spaceDir,
++	}); result.Allowed {
++		t.Fatal("Claude must not be able to create git hooks")
++	}
++	if result := Check(PermissionInput{
++		ToolName:     "Write",
++		ToolInput:    map[string]any{"file_path": filepath.Join(spaceDir, "_files", "notes.txt")},
++		UserCanWrite: true,
++		SpaceDir:     spaceDir,
++	}); !result.Allowed {
++		t.Fatalf("document file write should be allowed: %s", result.Reason)
++	}
++	if result := Check(PermissionInput{
++		ToolName:  "Glob",
++		ToolInput: map[string]any{"pattern": ".git/**", "path": spaceDir},
++		SpaceDir:  spaceDir,
++	}); result.Allowed {
++		t.Fatal("hidden metadata glob should be denied")
+ 	}
+ }
+ 
+-func TestCheck_ReadAllowsAttachDir(t *testing.T) {
+-	// AttachDir 内的文件应该允许 Read（claude 读取 session 附件）
+-	r := Check(PermissionInput{
+-		ToolName:  "Read",
+-		ToolInput: map[string]any{"file_path": "/tmp/akmdlibrary/session/abc/att_xxx_image.png"},
+-		SpaceDir:  "/app/docs/demo",
+-		AttachDir: "/tmp/akmdlibrary/session/abc",
++func TestClaudeProcessEnvStripsServerSecrets(t *testing.T) {
++	sessionDir := t.TempDir()
++	env := claudeProcessEnv(sessionDir, map[string]string{
++		"ANTHROPIC_AUTH_TOKEN": "model-token",
++		"JWT_SECRET":           "must-not-leak",
++		"LD_PRELOAD":           "/tmp/evil.so",
+ 	})
+-	if !r.Allowed {
+-		t.Errorf("expected attach dir access allowed, got deny: %s", r.Reason)
++	values := make(map[string]string, len(env))
++	for _, entry := range env {
++		key, value, ok := strings.Cut(entry, "=")
++		if ok {
++			values[key] = value
++		}
++	}
++	if values["JWT_SECRET"] != "" {
++		t.Fatal("JWT_SECRET must not be passed to Claude")
++	}
++	if values["LD_PRELOAD"] != "" {
++		t.Fatal("unsafe environment overrides must not be passed to Claude")
++	}
++	if values["ANTHROPIC_AUTH_TOKEN"] != "model-token" {
++		t.Fatal("allowed model token was not passed to Claude")
++	}
++	if values["HOME"] != sessionDir || values["TMPDIR"] != sessionDir {
++		t.Fatalf("home/temp must stay in session directory: HOME=%q TMPDIR=%q", values["HOME"], values["TMPDIR"])
+ 	}
+ }
+ 
+-func TestCheck_ReadDeniesOtherTmpPath(t *testing.T) {
+-	// AttachDir 外的 /tmp 路径仍应被拒绝
+-	r := Check(PermissionInput{
+-		ToolName:  "Read",
+-		ToolInput: map[string]any{"file_path": "/etc/passwd"},
+-		SpaceDir:  "/app/docs/demo",
+-		AttachDir: "/tmp/akmdlibrary/session/abc",
+-	})
+-	if r.Allowed {
+-		t.Error("path outside space & attach dir should be denied")
++func TestClaudeProcessArgsUseRestrictedDocumentTools(t *testing.T) {
++	viewerArgs := strings.Join(claudeProcessArgs("session", "prompt", "/tmp/session-attachments", "/app/CLAUDE.md", false), " ")
++	for _, required := range []string{
++		"--restricted",
++		"--safe-mode",
++		"--strict-mcp-config",
++		"--tools Read,Glob,Grep,TodoWrite",
++		"--append-system-prompt-file /app/CLAUDE.md",
++	} {
++		if !strings.Contains(viewerArgs, required) {
++			t.Errorf("viewer args missing %q: %s", required, viewerArgs)
++		}
++	}
++	for _, forbidden := range []string{"Bash", "WebFetch", "WebSearch", "Task", ",Write,", ",Edit,", "MultiEdit"} {
++		if strings.Contains(viewerArgs, forbidden) {
++			t.Errorf("viewer args unexpectedly include %q: %s", forbidden, viewerArgs)
++		}
++	}
++
++	editorArgs := strings.Join(claudeProcessArgs("session", "prompt", "/tmp/session-attachments", "/app/CLAUDE.md", true), " ")
++	if !strings.Contains(editorArgs, "Read,Glob,Grep,TodoWrite,Write,Edit,MultiEdit") {
++		t.Fatalf("editor args do not contain the document tool allowlist: %s", editorArgs)
++	}
++	for _, forbidden := range []string{"Bash", "WebFetch", "WebSearch", "Task"} {
++		if strings.Contains(editorArgs, forbidden) {
++			t.Errorf("editor args unexpectedly include %q: %s", forbidden, editorArgs)
++		}
++	}
++	if !strings.Contains(editorArgs, "--add-dir /tmp/session-attachments") {
++		t.Fatalf("session attachments directory was not passed to restricted Claude: %s", editorArgs)
+ 	}
+ }
+diff --git a/backend/internal/service/claude/session.go b/backend/internal/service/claude/session.go
+index e63652f..bb6cbe9 100644
+--- a/backend/internal/service/claude/session.go
++++ b/backend/internal/service/claude/session.go
+@@ -98,30 +98,20 @@ func (s *Session) Start(ctx context.Context) error {
+ 	s.cancel = cancel
+ 	claudePath := "claude"
+ 
+-	args := []string{
+-		"--print",
+-		"--verbose",
+-		"--output-format", "stream-json",
+-		"--input-format", "stream-json",
+-		"--permission-prompt-tool", "stdio",
+-	}
+-	// 把 sessionID 同时作为 claude 的 session_id（日志关联方便；不影响持久化策略）
+-	if s.sessionID != "" {
+-		args = append(args, "--session-id", s.sessionID)
+-	}
+-	if s.sysPrompt != "" {
+-		args = append(args, "--append-system-prompt", s.sysPrompt)
+-	}
++	args := claudeProcessArgs(
++		s.sessionID,
++		s.sysPrompt,
++		s.attachDir,
++		builtinClaudeInstructionsPath(),
++		s.userWrite,
++	)
+ 
+ 	cmd := exec.CommandContext(ctx, claudePath, args...)
+ 	cmd.Dir = s.spaceDir
+ 
+-	// 环境：继承父进程 + envOverrides
+-	env := append([]string{}, cmd.Environ()...)
+-	for k, v := range s.envOverrides {
+-		env = append(env, fmt.Sprintf("%s=%s", k, v))
+-	}
+-	cmd.Env = env
++	// Never inherit the server environment: it contains database paths, JWT
++	// secrets and deployment credentials that Claude has no reason to read.
++	cmd.Env = claudeProcessEnv(s.attachDir, s.envOverrides)
+ 
+ 	stdin, err := cmd.StdinPipe()
+ 	if err != nil {
+@@ -161,6 +151,84 @@ func (s *Session) Start(ctx context.Context) error {
+ 	return nil
+ }
+ 
++func claudeProcessArgs(sessionID, systemPrompt, attachDir, instructionFile string, userCanWrite bool) []string {
++	tools := "Read,Glob,Grep,TodoWrite"
++	if userCanWrite {
++		tools += ",Write,Edit,MultiEdit"
++	}
++	args := []string{
++		"--print",
++		"--verbose",
++		"--output-format", "stream-json",
++		"--input-format", "stream-json",
++		"--permission-prompt-tool", "stdio",
++		"--permission-mode", "manual",
++		"--restricted",
++		"--safe-mode",
++		"--strict-mcp-config",
++		"--tools", tools,
++	}
++	// 把 sessionID 同时作为 claude 的 session_id（日志关联方便；不影响持久化策略）
++	if sessionID != "" {
++		args = append(args, "--session-id", sessionID)
++	}
++	if systemPrompt != "" {
++		args = append(args, "--append-system-prompt", systemPrompt)
++	}
++	if attachDir != "" {
++		args = append(args, "--add-dir", attachDir)
++	}
++	if instructionFile != "" {
++		args = append(args, "--append-system-prompt-file", instructionFile)
++	}
++	return args
++}
++
++func builtinClaudeInstructionsPath() string {
++	if path := strings.TrimSpace(os.Getenv("AKMDL_CLAUDE_INSTRUCTIONS")); path != "" {
++		return path
++	}
++	const defaultPath = "/app/CLAUDE.md"
++	if info, err := os.Stat(defaultPath); err == nil && !info.IsDir() {
++		return defaultPath
++	}
++	return ""
++}
++
++var allowedClaudeEnvOverrides = map[string]struct{}{
++	"ANTHROPIC_API_KEY":       {},
++	"ANTHROPIC_AUTH_TOKEN":    {},
++	"ANTHROPIC_BASE_URL":      {},
++	"ANTHROPIC_MODEL":         {},
++	"CLAUDE_CODE_OAUTH_TOKEN": {},
++	"HTTPS_PROXY":             {},
++	"HTTP_PROXY":              {},
++	"NO_PROXY":                {},
++}
++
++func claudeProcessEnv(sessionDir string, overrides map[string]string) []string {
++	values := map[string]string{
++		"HOME":   sessionDir,
++		"LANG":   "C.UTF-8",
++		"LC_ALL": "C.UTF-8",
++		"PATH":   "/usr/local/bin:/usr/bin:/bin",
++		"TEMP":   sessionDir,
++		"TMP":    sessionDir,
++		"TMPDIR": sessionDir,
++	}
++	for key, value := range overrides {
++		if _, ok := allowedClaudeEnvOverrides[key]; ok {
++			values[key] = value
++		}
++	}
++
++	env := make([]string, 0, len(values))
++	for key, value := range values {
++		env = append(env, key+"="+value)
++	}
++	return env
++}
++
+ // sessionLogWriter 把 claude stderr 同步转发到日志和前端。
+ type sessionLogWriter struct {
+ 	session *Session
+diff --git a/backend/internal/service/login_limiter.go b/backend/internal/service/login_limiter.go
+new file mode 100644
+index 0000000..b8a95bb
+--- /dev/null
++++ b/backend/internal/service/login_limiter.go
+@@ -0,0 +1,118 @@
++package service
++
++import (
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	loginFailureWindow      = 15 * time.Minute
++	maxClientLoginFailures  = 5
++	maxAccountLoginFailures = 20
++)
++
++type loginFailureEntry struct {
++	count       int
++	windowStart time.Time
++}
++
++type LoginLimiter struct {
++	mu        sync.Mutex
++	now       func() time.Time
++	byClient  map[string]*loginFailureEntry
++	byAccount map[string]*loginFailureEntry
++}
++
++func NewLoginLimiter() *LoginLimiter {
++	return &LoginLimiter{
++		now:       time.Now,
++		byClient:  make(map[string]*loginFailureEntry),
++		byAccount: make(map[string]*loginFailureEntry),
++	}
++}
++
++func (l *LoginLimiter) RetryAfter(username, client string) time.Duration {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	now := l.now()
++	accountKey, clientKey := loginLimiterKeys(username, client)
++	return maxDuration(
++		limiterEntryRetryAfter(l.byClient[clientKey], maxClientLoginFailures, now),
++		limiterEntryRetryAfter(l.byAccount[accountKey], maxAccountLoginFailures, now),
++	)
++}
++
++func (l *LoginLimiter) RecordFailure(username, client string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	now := l.now()
++	accountKey, clientKey := loginLimiterKeys(username, client)
++	l.byClient[clientKey] = incrementLoginFailure(l.byClient[clientKey], now)
++	l.byAccount[accountKey] = incrementLoginFailure(l.byAccount[accountKey], now)
++	if len(l.byClient)+len(l.byAccount) > 10000 {
++		l.removeExpired(now)
++	}
++}
++
++func (l *LoginLimiter) RecordSuccess(username, client string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	accountKey, clientKey := loginLimiterKeys(username, client)
++	delete(l.byClient, clientKey)
++	delete(l.byAccount, accountKey)
++}
++
++func loginLimiterKeys(username, client string) (string, string) {
++	account := strings.ToLower(strings.TrimSpace(username))
++	client = strings.TrimSpace(client)
++	return account, account + "|" + client
++}
++
++func incrementLoginFailure(entry *loginFailureEntry, now time.Time) *loginFailureEntry {
++	if entry == nil || now.Sub(entry.windowStart) >= loginFailureWindow {
++		return &loginFailureEntry{count: 1, windowStart: now}
++	}
++	entry.count++
++	return entry
++}
++
++func limiterEntryRetryAfter(entry *loginFailureEntry, limit int, now time.Time) time.Duration {
++	if entry == nil || entry.count < limit {
++		return 0
++	}
++	remaining := loginFailureWindow - now.Sub(entry.windowStart)
++	if remaining <= 0 {
++		return 0
++	}
++	return remaining
++}
++
++func (l *LoginLimiter) removeExpired(now time.Time) {
++	for key, entry := range l.byClient {
++		if now.Sub(entry.windowStart) >= loginFailureWindow {
++			delete(l.byClient, key)
++		}
++	}
++	for key, entry := range l.byAccount {
++		if now.Sub(entry.windowStart) >= loginFailureWindow {
++			delete(l.byAccount, key)
++		}
++	}
++	if len(l.byClient) > 10000 {
++		l.byClient = make(map[string]*loginFailureEntry)
++	}
++	if len(l.byAccount) > 10000 {
++		l.byAccount = make(map[string]*loginFailureEntry)
++	}
++}
++
++func maxDuration(a, b time.Duration) time.Duration {
++	if a > b {
++		return a
++	}
++	return b
++}
+diff --git a/backend/internal/service/login_limiter_test.go b/backend/internal/service/login_limiter_test.go
+new file mode 100644
+index 0000000..03c85d2
+--- /dev/null
++++ b/backend/internal/service/login_limiter_test.go
+@@ -0,0 +1,62 @@
++package service
++
++import (
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestLoginLimiterBlocksByAccountAndClient(t *testing.T) {
++	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
++	limiter := NewLoginLimiter()
++	limiter.now = func() time.Time { return now }
++
++	for i := 0; i < maxClientLoginFailures-1; i++ {
++		limiter.RecordFailure("Alice", "192.0.2.1")
++		if retry := limiter.RetryAfter("alice", "192.0.2.1"); retry != 0 {
++			t.Fatalf("unexpected block after %d failures: %s", i+1, retry)
++		}
++	}
++	limiter.RecordFailure("alice", "192.0.2.1")
++	if retry := limiter.RetryAfter("ALICE", "192.0.2.1"); retry < loginFailureWindow-time.Second {
++		t.Fatalf("blocked duration = %s, want about %s", retry, loginFailureWindow)
++	}
++	if retry := limiter.RetryAfter("alice", "192.0.2.2"); retry != 0 {
++		t.Fatalf("different client should not inherit client block: %s", retry)
++	}
++
++	limiter.RecordSuccess("alice", "192.0.2.1")
++	if retry := limiter.RetryAfter("alice", "192.0.2.1"); retry != 0 {
++		t.Fatalf("successful login should clear failures: %s", retry)
++	}
++}
++
++func TestLoginLimiterGlobalAccountLimitAndExpiry(t *testing.T) {
++	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
++	limiter := NewLoginLimiter()
++	limiter.now = func() time.Time { return now }
++
++	for i := 0; i < maxAccountLoginFailures; i++ {
++		limiter.RecordFailure("alice", "client-"+strconv.Itoa(i))
++	}
++	if retry := limiter.RetryAfter("alice", "203.0.113.99"); retry == 0 {
++		t.Fatal("distributed failures should trigger account limit")
++	}
++
++	now = now.Add(loginFailureWindow)
++	if retry := limiter.RetryAfter("alice", "203.0.113.99"); retry != 0 {
++		t.Fatalf("expired block should clear: %s", retry)
++	}
++}
++
++func TestValidatePassword(t *testing.T) {
++	if err := ValidatePassword("1234567890"); err != nil {
++		t.Fatalf("valid password rejected: %v", err)
++	}
++	for _, password := range []string{"", "   ", "123456789", strings.Repeat("a", 73)} {
++		if err := ValidatePassword(password); err == nil {
++			t.Errorf("weak or oversized password accepted: %q", password)
++		}
++	}
++}
+diff --git a/backend/internal/service/user_service.go b/backend/internal/service/user_service.go
+index 1e93058..48a4e98 100644
+--- a/backend/internal/service/user_service.go
++++ b/backend/internal/service/user_service.go
+@@ -50,6 +50,9 @@ func (s *UserService) Update(id int, req *model.UpdateUserRequest) (*model.User,
+ }
+ 
+ func (s *UserService) Delete(id int) error {
++	if err := s.authService.RevokeUserSessions(id); err != nil {
++		return err
++	}
+ 	return s.userRepo.Delete(id)
+ }
+ 
+@@ -58,5 +61,8 @@ func (s *UserService) ResetPassword(id int, newPassword string) error {
+ 	if err != nil {
+ 		return fmt.Errorf("failed to hash password: %w", err)
+ 	}
+-	return s.userRepo.UpdatePassword(id, passwordHash)
++	if err := s.userRepo.UpdatePassword(id, passwordHash); err != nil {
++		return err
++	}
++	return s.authService.RevokeUserSessions(id)
+ }
+diff --git a/frontend/src/pages/AdminPage.tsx b/frontend/src/pages/AdminPage.tsx
+index 9359cd0..27df01d 100644
+--- a/frontend/src/pages/AdminPage.tsx
++++ b/frontend/src/pages/AdminPage.tsx
+@@ -48,7 +48,7 @@ export default function AdminPage() {
+   const codeTheme = usePreferenceStore((state) => normalizeCodeTheme(state.preferences.code_theme));
+   const setCodeTheme = usePreferenceStore((state) => state.setCodeTheme);
+ 
+-  const { user: currentUser } = useAuthStore();
++  const { user: currentUser, logout } = useAuthStore();
+   const isAdminUser = currentUser?.role === 'admin';
+   const activeTab = new URLSearchParams(location.search).get('tab') || (isAdminUser ? 'users' : 'profile');
+ 
+@@ -187,13 +187,10 @@ export default function AdminPage() {
+   const [claudeSettingsError, setClaudeSettingsError] = useState('');
+   const [claudeShowFullSettings, setClaudeShowFullSettings] = useState(false);
+   const [claudeSystemPrompt, setClaudeSystemPrompt] = useState('');
+-  const [claudeAllowBash, setClaudeAllowBash] = useState(false);
+-  const [claudeAllowWeb, setClaudeAllowWeb] = useState(false);
+   const [claudeTokenSaving, setClaudeTokenSaving] = useState(false);
+   const [claudeTokenMsg, setClaudeTokenMsg] = useState('');
+   const [claudePromptSaving, setClaudePromptSaving] = useState(false);
+   const [claudePromptMsg, setClaudePromptMsg] = useState('');
+-  const [claudeToolMsg, setClaudeToolMsg] = useState('');
+ 
+   // ---- 图标选择器点击外部关闭 ----
+   useEffect(() => {
+@@ -345,11 +342,8 @@ export default function AdminPage() {
+       setClaudeEnvModel(cfg.settings_json?.env?.ANTHROPIC_MODEL ?? '');
+       setClaudeSettingsRaw(JSON.stringify(cfg.settings_json ?? {}, null, 2));
+       setClaudeSystemPrompt(cfg.system_prompt ?? '');
+-      setClaudeAllowBash(cfg.tool_config?.allow_bash ?? false);
+-      setClaudeAllowWeb(cfg.tool_config?.allow_web ?? false);
+       setClaudeTokenMsg('');
+       setClaudePromptMsg('');
+-      setClaudeToolMsg('');
+     }).catch(() => setClaudeTokenMsg('加载 Claude 配置失败'));
+   }, [activeTab]);
+ 
+@@ -1874,9 +1868,7 @@ export default function AdminPage() {
+     }
+     try {
+       await authApi.changePassword({ old_password: passwordForm.old_password, new_password: passwordForm.new_password });
+-      setPasswordForm({ old_password: '', new_password: '', confirm_password: '' });
+-      setPasswordMsg('密码修改成功');
+-      setTimeout(() => setPasswordMsg(''), 2000);
++      logout();
+     } catch (err: any) {
+       setPasswordMsg(err.message || '密码修改失败');
+     }
+@@ -2138,32 +2130,6 @@ export default function AdminPage() {
+     setClaudePromptMsg('');
+   };
+ 
+-  const handleToggleTool = async (key: 'allow_bash' | 'allow_web', value: boolean) => {
+-    // 即时提交：先 optimistic UI，失败则回滚
+-    const prevBash = claudeAllowBash;
+-    const prevWeb = claudeAllowWeb;
+-    if (key === 'allow_bash') setClaudeAllowBash(value);
+-    else setClaudeAllowWeb(value);
+-    setClaudeToolMsg('');
+-    try {
+-      const cfg: ClaudeAdminConfig = {
+-        settings_json: claudeConfig?.settings_json ?? {},
+-        system_prompt: claudeConfig?.system_prompt ?? '',
+-        tool_config: {
+-          allow_bash: key === 'allow_bash' ? value : prevBash,
+-          allow_web: key === 'allow_web' ? value : prevWeb,
+-        },
+-      };
+-      await claudeApi.updateConfig(cfg);
+-      setClaudeConfig(cfg);
+-    } catch (e: any) {
+-      // 回滚
+-      setClaudeAllowBash(prevBash);
+-      setClaudeAllowWeb(prevWeb);
+-      setClaudeToolMsg('工具权限保存失败: ' + (e.message || ''));
+-    }
+-  };
+-
+   const renderClaudeConfig = () => {
+     return (
+       <>
+@@ -2259,32 +2225,12 @@ export default function AdminPage() {
+             )}
+           </section>
+ 
+-          {/* 工具权限开关（变换即提交） */}
++          {/* 工具权限固定为文档范围，不允许管理员放开系统工具。 */}
+           <section className="bg-white rounded-lg p-5 border border-notion-border">
+             <h2 className="text-sm font-medium text-notion-text mb-3">工具权限</h2>
+-            <div className="space-y-2">
+-              <label className="flex items-center gap-2 cursor-pointer select-none">
+-                <input
+-                  type="checkbox"
+-                  checked={claudeAllowBash}
+-                  onChange={(e) => handleToggleTool('allow_bash', e.target.checked)}
+-                  className="w-4 h-4 rounded border-notion-border text-notion-text focus:ring-blue-500"
+-                />
+-                <span className="text-sm text-notion-text">允许 Bash 工具（默认拒绝，启用前请评估风险）</span>
+-              </label>
+-              <label className="flex items-center gap-2 cursor-pointer select-none">
+-                <input
+-                  type="checkbox"
+-                  checked={claudeAllowWeb}
+-                  onChange={(e) => handleToggleTool('allow_web', e.target.checked)}
+-                  className="w-4 h-4 rounded border-notion-border text-notion-text focus:ring-blue-500"
+-                />
+-                <span className="text-sm text-notion-text">允许网络工具（WebSearch / WebFetch）</span>
+-              </label>
+-            </div>
+-            {claudeToolMsg && (
+-              <div className="text-xs text-red-600 mt-2">{claudeToolMsg}</div>
+-            )}
++            <p className="text-sm text-notion-textSecondary">
++              Claude 仅允许读取和编辑当前空间的文档。Bash、网络、任务代理、MCP 及未识别工具始终禁用。
++            </p>
+           </section>
+ 
+           {/* 默认系统提示词 */}

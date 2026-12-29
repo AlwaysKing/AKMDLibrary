@@ -50,6 +50,9 @@ func (s *UserService) Update(id int, req *model.UpdateUserRequest) (*model.User,
 }
 
 func (s *UserService) Delete(id int) error {
+	if err := s.authService.RevokeUserSessions(id); err != nil {
+		return err
+	}
 	return s.userRepo.Delete(id)
 }
 
@@ -58,5 +61,8 @@ func (s *UserService) ResetPassword(id int, newPassword string) error {
 	if err != nil {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
-	return s.userRepo.UpdatePassword(id, passwordHash)
+	if err := s.userRepo.UpdatePassword(id, passwordHash); err != nil {
+		return err
+	}
+	return s.authService.RevokeUserSessions(id)
 }
