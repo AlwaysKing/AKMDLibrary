@@ -17,8 +17,11 @@ import { onSyncStatusChange, flushSync } from '../services/syncModule';
 import { gitApi, GitRepoState } from '../api/git';
 import { pagesApi } from '../api/pages';
 import { personalApi } from '../api/personal';
+import { publicationApi, type PublicPageSettings } from '../api/publicPages';
 import { showToast } from '../components/Toast';
-import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus } from 'lucide-react';
+import PublicPageSettingsDialog from '../components/PublicPage/PublicPageSettingsDialog';
+import ToggleSwitch from '../components/ToggleSwitch';
+import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus, Globe2 } from 'lucide-react';
 
 // 页面不存在时的提示
 function PageNotFound() {
@@ -126,12 +129,60 @@ export default function PageViewPage() {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const pageMenuButtonRef = useRef<HTMLButtonElement>(null);
   const [showPageMenu, setShowPageMenu] = useState(false);
+  const [showPublicPageDialog, setShowPublicPageDialog] = useState(false);
+  const [publicPageSettings, setPublicPageSettings] = useState<PublicPageSettings | null>(null);
+  const [publicPageSettingsLoading, setPublicPageSettingsLoading] = useState(false);
+  const [publicPageSettingsError, setPublicPageSettingsError] = useState(false);
+  const [publicPagePublishing, setPublicPagePublishing] = useState(false);
+  const publicPageContextKey = !isPersonalNote && activeSpaceSlug && pageId
+    ? `${activeSpaceSlug}:${pageId}`
+    : '';
+  const publicPageContextKeyRef = useRef(publicPageContextKey);
+  const publicPageToggleRequestRef = useRef(0);
+  publicPageContextKeyRef.current = publicPageContextKey;
   const [pageMenuPosition, setPageMenuPosition] = useState<{ top: number; right: number } | null>(null);
   const [syncStatus, setSyncStatus] = useState<'unsaved' | 'syncing' | 'synced' | null>(null);
   const [lastSyncDate, setLastSyncDate] = useState<Date | null>(null);
   const [gitState, setGitState] = useState<GitRepoState | null>(null);
   const [committing, setCommitting] = useState(false);
   const [, setTick] = useState(0);
+
+  useEffect(() => {
+    setShowPublicPageDialog(false);
+    setShowPageMenu(false);
+    setPublicPageSettings(null);
+    setPublicPageSettingsLoading(false);
+    setPublicPageSettingsError(false);
+    publicPageToggleRequestRef.current += 1;
+    setPublicPagePublishing(false);
+  }, [publicPageContextKey]);
+
+  useEffect(() => {
+    if (!showPageMenu || isPersonalNote || !activeSpaceSlug || !pageId) return;
+    let cancelled = false;
+    setPublicPageSettings(null);
+    setPublicPageSettingsLoading(true);
+    setPublicPageSettingsError(false);
+    publicationApi.get(activeSpaceSlug, pageId)
+      .then((nextSettings) => {
+        if (!cancelled) {
+          setPublicPageSettings(nextSettings);
+          setPublicPageSettingsError(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPublicPageSettings(null);
+          setPublicPageSettingsError(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPublicPageSettingsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSpaceSlug, isPersonalNote, pageId, showPageMenu]);
 
   // Refresh git state for the current space. Called on page mount, after
   // successful sync (page content may now be on disk as a dirty file), and
@@ -417,6 +468,9 @@ export default function PageViewPage() {
       return;
     }
     syncPageMenuPosition();
+    setPublicPageSettings(null);
+    setPublicPageSettingsLoading(true);
+    setPublicPageSettingsError(false);
     setShowPageMenu(true);
   }, [showPageMenu, syncPageMenuPosition]);
 
@@ -547,6 +601,41 @@ export default function PageViewPage() {
   }
 
   const showCover = !!currentPage.cover_url;
+  const handlePublicPageToggle = async () => {
+    if (!activeSpaceSlug || !publicPageSettings || publicPagePublishing) return;
+    const requestContextKey = publicPageContextKey;
+    const requestId = publicPageToggleRequestRef.current + 1;
+    publicPageToggleRequestRef.current = requestId;
+    setPublicPagePublishing(true);
+    try {
+      if (publicPageSettings.published) {
+        await publicationApi.unpublish(activeSpaceSlug, currentPage.id);
+        if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
+        const nextSettings: PublicPageSettings = {
+          published: false,
+          has_password: false,
+          allow_subpages: false,
+        };
+        setPublicPageSettings(nextSettings);
+        showToast('已取消公开发布');
+      } else {
+        const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
+          allow_subpages: false,
+        });
+        if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
+        setPublicPageSettings(nextSettings);
+        showToast('页面已公开发布');
+      }
+    } catch {
+      if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
+      showToast(publicPageSettings.published ? '取消发布失败，请稍后重试' : '发布失败，请稍后重试');
+    } finally {
+      if (publicPageToggleRequestRef.current === requestId && publicPageContextKeyRef.current === requestContextKey) {
+        setPublicPagePublishing(false);
+      }
+    }
+  };
+
   const pageMenuPortal = showPageMenu && pageMenuPosition
     ? createPortal(
         <>
@@ -575,9 +664,7 @@ export default function PageViewPage() {
               }`}
             >
               <span>全宽页面</span>
-              <div className={`w-8 h-4 rounded-full transition-colors relative ${currentPage.full_page ? 'bg-blue-500' : 'bg-gray-300'}`}>
-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${currentPage.full_page ? 'translate-x-4' : 'translate-x-0.5'}`} />
-              </div>
+              <ToggleSwitch checked={!!currentPage.full_page} />
             </button>
             <button
               type="button"
@@ -589,10 +676,51 @@ export default function PageViewPage() {
               className="w-full flex items-center justify-between px-3 py-2 text-sm text-notion-text hover:bg-notion-hover transition-colors"
             >
               <span>锁定页面</span>
-              <div className={`w-8 h-4 rounded-full transition-colors relative ${currentPage.is_locked ? 'bg-blue-500' : 'bg-gray-300'}`}>
-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${currentPage.is_locked ? 'translate-x-4' : 'translate-x-0.5'}`} />
-              </div>
+              <ToggleSwitch checked={!!currentPage.is_locked} />
             </button>
+            {!isPersonalNote && activeSpaceSlug && (
+              <div className="w-full flex items-center justify-between px-3 py-2 text-sm text-notion-text hover:bg-notion-hover transition-colors">
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClick={() => {
+                    setShowPageMenu(false);
+                    setShowPublicPageDialog(true);
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left text-sm text-notion-text"
+                >
+                  <Globe2 className="h-4 w-4 shrink-0 text-notion-textSecondary" />
+                  <span>公开发布页面</span>
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!!publicPageSettings?.published}
+                  aria-label={publicPageSettings?.published ? '取消公开发布' : '公开发布'}
+                  aria-busy={publicPageSettingsLoading || publicPagePublishing}
+                  disabled={publicPageSettingsLoading || publicPagePublishing || !publicPageSettings}
+                  title={publicPageSettingsLoading
+                    ? '正在读取公开状态'
+                    : publicPageSettingsError
+                      ? '公开状态读取失败，点击左侧文字重试'
+                      : undefined}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClick={() => {
+                    void handlePublicPageToggle();
+                  }}
+                  className={`relative shrink-0 border-0 bg-transparent p-0 disabled:opacity-60 ${publicPageSettingsLoading || publicPagePublishing ? 'disabled:cursor-wait' : 'disabled:cursor-not-allowed'}`}
+                >
+                  <ToggleSwitch
+                    checked={!!publicPageSettings?.published}
+                    loading={publicPageSettingsLoading || publicPagePublishing}
+                  />
+                </button>
+              </div>
+            )}
             <div className="my-1 border-t border-notion-border" />
             <button
               type="button"
@@ -626,6 +754,19 @@ export default function PageViewPage() {
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-notion-bg">
+      {showPublicPageDialog && !isPersonalNote && activeSpaceSlug && (
+        <PublicPageSettingsDialog
+          spaceSlug={activeSpaceSlug}
+          pageId={currentPage.id}
+          pageTitle={currentPage.title}
+          onClose={() => setShowPublicPageDialog(false)}
+          onSettingsChange={(nextSettings) => {
+            if (publicPageContextKeyRef.current === publicPageContextKey) {
+              setPublicPageSettings(nextSettings);
+            }
+          }}
+        />
+      )}
       {/* Breadcrumb — 固定在顶部，不随内容滚动 */}
       <Breadcrumb
         pageTitle={currentPage.title}

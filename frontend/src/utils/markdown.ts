@@ -67,7 +67,7 @@ export function needsToggleMarkdownMigration(markdown: string): boolean {
 /**
  * Parse markdown and convert to BlockNote blocks
  */
-export function markdownToBlocks(markdown: string): PartialBlock[] {
+export function markdownToBlocks(markdown: string, publicMode = false): PartialBlock[] {
   if (!markdown) {
     return [{ type: 'paragraph', content: [{ type: 'text', text: '', styles: {} }] }];
   }
@@ -129,7 +129,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
 
       const innerMarkdown = innerLines.join('\n');
       if (innerMarkdown.trim()) {
-        const childBlocks = markdownToBlocks(innerMarkdown);
+        const childBlocks = markdownToBlocks(innerMarkdown, publicMode);
         for (const block of childBlocks) {
           parsedBlocks.push({ block, indent: currentIndentLevel + 1 });
         }
@@ -176,7 +176,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
           content: parseInlineFormatting(titleText),
         };
         if (contentText.trim()) {
-          block.children = markdownToBlocks(contentText);
+          block.children = markdownToBlocks(contentText, publicMode);
         }
         pushBlock(block);
       } else {
@@ -189,7 +189,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
           content: parseInlineFormatting(titleText),
         };
         if (contentText.trim()) {
-          block.children = markdownToBlocks(contentText);
+          block.children = markdownToBlocks(contentText, publicMode);
         }
         pushBlock(block);
       }
@@ -400,7 +400,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
             syncId: attrs.id,
             quoted: JSON.stringify(quoted),
           },
-          children: contentText.trim() ? markdownToBlocks(contentText) : [{ type: 'paragraph' }],
+          children: contentText.trim() ? markdownToBlocks(contentText, publicMode) : [{ type: 'paragraph' }],
         });
         continue;
       }
@@ -743,6 +743,35 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
       continue;
     }
 
+    // Server-generated public-page directives. User-authored directives are
+    // escaped by the public API before these are emitted.
+    if (publicMode) {
+      const publicLinkAttrs = matchSelfClosingTag(trimmed, 'public-link');
+      if (publicLinkAttrs?.['data-page-id']) {
+        pushBlock({
+          type: 'publicLink',
+          props: {
+            pageId: publicLinkAttrs['data-page-id'],
+            kind: publicLinkAttrs['data-kind'] || 'navigation',
+          },
+        });
+        i++;
+        continue;
+      }
+
+      const publicUnavailableAttrs = matchSelfClosingTag(trimmed, 'public-unavailable');
+      if (publicUnavailableAttrs) {
+        pushBlock({
+          type: 'publicUnavailable',
+          props: {
+            kind: publicUnavailableAttrs['data-kind'] || 'content',
+          },
+        });
+        i++;
+        continue;
+      }
+    }
+
     // Subpage: <sub-page data-id="uuid"></sub-page> (legacy: <!-- subpage:uuid -->)
     const subpageId = trimmed.match(/^<sub-page\s+data-id="([a-f0-9]{32})"\s*><\/sub-page>$/)?.[1]
       || trimmed.match(/^<!--\s*subpage:([a-f0-9]{32})\s*-->$/)?.[1];
@@ -777,7 +806,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
       while ((colMatch = columnRegex.exec(innerContent)) !== null) {
         const ratio = colMatch[1] ? parseInt(colMatch[1]) : 50;
         const colContent = colMatch[2].trim();
-        const colBlocks = colContent ? markdownToBlocks(colContent) : [{ type: 'paragraph' }];
+        const colBlocks = colContent ? markdownToBlocks(colContent, publicMode) : [{ type: 'paragraph' }];
         columnChildren.push({
           type: 'column',
           props: { widthRatio: ratio },
@@ -1352,6 +1381,15 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
         return `<book-mark data-url="${block.props.url}"></book-mark>`;
       }
       return '';
+
+    case 'publicLink':
+      if (block.props?.pageId) {
+        return `<public-link data-kind="${escapeHtmlAttribute(block.props.kind || 'navigation')}" data-page-id="${escapeHtmlAttribute(block.props.pageId)}"></public-link>`;
+      }
+      return '';
+
+    case 'publicUnavailable':
+      return `<public-unavailable data-kind="${escapeHtmlAttribute(block.props?.kind || 'content')}"></public-unavailable>`;
 
     case 'subpage':
       if (block.props?.pageId) {

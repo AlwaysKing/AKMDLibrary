@@ -555,6 +555,16 @@ func sortNodesByOrder(nodes []*model.PageNode) {
 }
 
 func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, error) {
+	return s.getByID(spaceSlug, pageID, true)
+}
+
+// GetReadOnlyByID reads a page without updating recent access or repairing cached
+// file state. Public page requests must not mutate private workspace metadata.
+func (s *PageService) GetReadOnlyByID(spaceSlug string, pageID string) (*model.Page, error) {
+	return s.getByID(spaceSlug, pageID, false)
+}
+
+func (s *PageService) getByID(spaceSlug string, pageID string, sideEffects bool) (*model.Page, error) {
 	start := time.Now()
 	log.Printf("[page-debug] service.GetByID waiting-page-lock slug=%s pageID=%s", spaceSlug, pageID)
 	unlock := s.lockPage(pageID)
@@ -584,8 +594,10 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
 		if os.IsNotExist(err) {
 			// 缓存行指向的文件已经不在磁盘上（历史删除遗留的孤儿行）。只清这一行，
 			// 子页面目录的缓存行不跟着删——它们的文件可能还在，下次拉树会按 ID 重建。
-			if cleanupErr := repo.Delete(pageID); cleanupErr != nil {
-				log.Printf("warning: failed to clean orphan page row %s (%s): %v", pageID, page.FilePath, cleanupErr)
+			if sideEffects {
+				if cleanupErr := repo.Delete(pageID); cleanupErr != nil {
+					log.Printf("warning: failed to clean orphan page row %s (%s): %v", pageID, page.FilePath, cleanupErr)
+				}
 			}
 			return nil, fmt.Errorf("page not found")
 		}
@@ -599,7 +611,7 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
 	log.Printf("[page-debug] service.GetByID after-frontmatter.Parse slug=%s pageID=%s bodyBytes=%d fmID=%s elapsed=%s", spaceSlug, pageID, len(body), fm.ID, time.Since(start))
 
 	// Ensure frontmatter has the page ID (repair if missing)
-	if fm.ID == "" {
+	if fm.ID == "" && sideEffects {
 		fm.ID = pageID
 		assembled := frontmatter.Render(fm, body)
 		log.Printf("[page-debug] service.GetByID before-repair-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
@@ -632,22 +644,26 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
 
 	// Track page access for "recent" feature
 	log.Printf("[page-debug] service.GetByID before-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
-	if err := repo.TouchAccess(pageID); err != nil {
-		log.Printf("[page-debug] service.GetByID TouchAccess-error slug=%s pageID=%s err=%v elapsed=%s", spaceSlug, pageID, err, time.Since(start))
-	} else {
-		log.Printf("[page-debug] service.GetByID after-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
+	if sideEffects {
+		if err := repo.TouchAccess(pageID); err != nil {
+			log.Printf("[page-debug] service.GetByID TouchAccess-error slug=%s pageID=%s err=%v elapsed=%s", spaceSlug, pageID, err, time.Since(start))
+		} else {
+			log.Printf("[page-debug] service.GetByID after-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
+		}
 	}
 
 	// Maintain subpage blocks: add missing, remove stale
 	log.Printf("[page-debug] service.GetByID before-maintainSubpageBlocks slug=%s pageID=%s filePath=%s contentBytes=%d elapsed=%s", spaceSlug, pageID, page.FilePath, len(page.Content), time.Since(start))
-	maintained := s.maintainSubpageBlocks(page.Content, repo, page.FilePath)
-	log.Printf("[page-debug] service.GetByID after-maintainSubpageBlocks slug=%s pageID=%s changed=%t maintainedBytes=%d elapsed=%s", spaceSlug, pageID, maintained != page.Content, len(maintained), time.Since(start))
-	if maintained != page.Content {
-		assembled := frontmatter.Render(fm, maintained)
-		log.Printf("[page-debug] service.GetByID before-maintain-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
-		diagWriteFile("GetByID.rewriteMaintain", filePath, assembled)
-		page.Content = maintained
-		log.Printf("[page-debug] service.GetByID after-maintain-write slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
+	if sideEffects {
+		maintained := s.maintainSubpageBlocks(page.Content, repo, page.FilePath)
+		log.Printf("[page-debug] service.GetByID after-maintainSubpageBlocks slug=%s pageID=%s changed=%t maintainedBytes=%d elapsed=%s", spaceSlug, pageID, maintained != page.Content, len(maintained), time.Since(start))
+		if maintained != page.Content {
+			assembled := frontmatter.Render(fm, maintained)
+			log.Printf("[page-debug] service.GetByID before-maintain-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
+			diagWriteFile("GetByID.rewriteMaintain", filePath, assembled)
+			page.Content = maintained
+			log.Printf("[page-debug] service.GetByID after-maintain-write slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
+		}
 	}
 
 	// fileContent blocks hydrate their content client-side via the files
@@ -969,27 +985,40 @@ func (s *PageService) GetAssetPath(spaceSlug string, pageID string, assetPath st
 	}
 
 	pageDir := filepath.Dir(page.FilePath)
-	fullPath := filepath.Join(s.docsDir, pageDir, "_assets", assetPath)
-
-	absPath, err := filepath.Abs(fullPath)
+	assetsDir, err := filepath.Abs(filepath.Join(s.docsDir, pageDir, "_assets"))
 	if err != nil {
 		return "", err
 	}
-
-	absDocsDir, err := filepath.Abs(s.docsDir)
+	assetPath = filepath.FromSlash(assetPath)
+	if filepath.IsAbs(assetPath) {
+		return "", errors.New("invalid asset path")
+	}
+	candidate := filepath.Clean(filepath.Join(assetsDir, assetPath))
+	relative, err := filepath.Rel(assetsDir, candidate)
 	if err != nil {
 		return "", err
 	}
-
-	if !strings.HasPrefix(absPath, absDocsDir) {
+	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return "", errors.New("invalid asset path")
 	}
 
-	if _, err := os.Stat(absPath); os.IsNotExist(err) {
+	resolvedAssetsDir, err := filepath.EvalSymlinks(assetsDir)
+	if err != nil {
 		return "", errors.New("asset not found")
 	}
+	resolvedPath, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", errors.New("asset not found")
+	}
+	resolvedRelative, err := filepath.Rel(resolvedAssetsDir, resolvedPath)
+	if err != nil {
+		return "", err
+	}
+	if resolvedRelative == ".." || strings.HasPrefix(resolvedRelative, ".."+string(filepath.Separator)) {
+		return "", errors.New("invalid asset path")
+	}
 
-	return absPath, nil
+	return resolvedPath, nil
 }
 
 func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, source io.Reader) (string, error) {

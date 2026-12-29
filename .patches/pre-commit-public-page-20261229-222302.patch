@@ -1,0 +1,3003 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index 26e3033..b95ef9d 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -103,6 +103,7 @@ func New(cfg Config) (*App, error) {
+ 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
+ 	toggleStateRepo := repository.NewToggleStateRepository(db)
+ 	sessionRepo := repository.NewSessionRepository(db)
++	publicPageRepo := repository.NewPublicPageRepository(db.DB)
+ 
+ 	// Initialize services
+ 	authService := service.NewAuthService(userRepo, sessionRepo, cfg.JWTSecret)
+@@ -146,6 +147,12 @@ func New(cfg Config) (*App, error) {
+ 	databaseService.SetToggleStateRepository(toggleStateRepo)
+ 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
+ 	assetService := service.NewAssetService(pageService, databaseService)
++	publicPageService := service.NewPublicPageService(
++		publicPageRepo,
++		spaceRepo,
++		pageService,
++		cfg.JWTSecret,
++	)
+ 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
+ 
+ 	// Sync spaces from filesystem on startup
+@@ -177,6 +184,7 @@ func New(cfg Config) (*App, error) {
+ 	syncedBlockHandler := handler.NewSyncedBlockHandler(pageService, spaceService)
+ 	databaseHandler := handler.NewDatabaseHandler(databaseService, spaceService)
+ 	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
++	publicPageHandler := handler.NewPublicPageHandler(publicPageService, assetService)
+ 
+ 	// Initialize middleware
+ 	authMiddleware := middleware.NewAuthMiddleware(authService, spaceService)
+@@ -216,6 +224,11 @@ func New(cfg Config) (*App, error) {
+ 	r.Post("/api/auth/refresh", authHandler.Refresh)
+ 	r.Post("/api/auth/logout", authHandler.Logout)
+ 	r.Get("/api/site-settings", siteSettingHandler.Get)
++	r.Get("/api/public-pages/{accessKey}", publicPageHandler.Info)
++	r.Post("/api/public-pages/{accessKey}/unlock", publicPageHandler.Unlock)
++	r.Get("/api/public-pages/{accessKey}/content", publicPageHandler.Content)
++	r.Get("/api/public-pages/{accessKey}/pages/{pageID}/content", publicPageHandler.SubpageContent)
++	r.Get("/api/public-pages/{accessKey}/pages/{pageID}/assets/*", publicPageHandler.ServeAsset)
+ 	// Claude WebSocket（独立鉴权——浏览器 WS 不能用 Authorization header）
+ 	r.Get("/api/spaces/{slug}/claude/ws", claudeHandler.ChatWS)
+ 	// Claude 附件上传（multipart，5MB 上限，鉴权同 WS：query param ?token=）
+@@ -270,6 +283,10 @@ func New(cfg Config) (*App, error) {
+ 		r.Get("/api/spaces/{slug}/pages/starred", pageHandler.ListStarred)
+ 		r.Get("/api/spaces/{slug}/pages/recent", pageHandler.ListRecent)
+ 		r.Get("/api/spaces/{slug}/pages/{id}", pageHandler.GetByID)
++		r.With(authMiddleware.RequireSpaceReadAccess).Get(
++			"/api/spaces/{slug}/pages/{id}/publication",
++			publicPageHandler.GetSettings,
++		)
+ 		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
+ 		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
+ 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
+@@ -283,6 +300,8 @@ func New(cfg Config) (*App, error) {
+ 			r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
+ 			r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
+ 			r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
++			r.Put("/api/spaces/{slug}/pages/{id}/publication", publicPageHandler.Publish)
++			r.Delete("/api/spaces/{slug}/pages/{id}/publication", publicPageHandler.Unpublish)
+ 		})
+ 
+ 		// Synced blocks
+diff --git a/backend/internal/app/public_page_test.go b/backend/internal/app/public_page_test.go
+new file mode 100644
+index 0000000..6030cb3
+--- /dev/null
++++ b/backend/internal/app/public_page_test.go
+@@ -0,0 +1,160 @@
++package app
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++)
++
++func TestPublicPageHTTPLifecycle(t *testing.T) {
++	application := newTestApplication(t)
++	token := loginForAuthorizationTest(t, application, "admin", "admin123")
++	space := createSpaceForAuthorizationTest(t, application, token, "PublicAPISpace")
++	page := createPageForAuthorizationTest(t, application, token, space.Slug, "Public Page")
++
++	publishBody := map[string]any{
++		"password":       "secret-1",
++		"allow_subpages": false,
++	}
++	status, response := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodPut,
++		"/api/spaces/"+space.Slug+"/pages/"+page.ID+"/publication",
++		token,
++		bytes.NewReader(mustJSON(t, publishBody)),
++	)
++	if status != http.StatusOK {
++		t.Fatalf("publish status = %d, body = %s", status, response)
++	}
++	var settings model.PublicPageSettings
++	if err := json.Unmarshal(response, &settings); err != nil {
++		t.Fatal(err)
++	}
++	if !settings.Published || settings.AccessKey == "" || !settings.HasPassword {
++		t.Fatalf("unexpected publication settings: %#v", settings)
++	}
++
++	infoStatus, infoBody := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/public-pages/"+settings.AccessKey,
++		"",
++		nil,
++	)
++	if infoStatus != http.StatusOK {
++		t.Fatalf("public info status = %d, body = %s", infoStatus, infoBody)
++	}
++	var info model.PublicPageInfo
++	if err := json.Unmarshal(infoBody, &info); err != nil {
++		t.Fatal(err)
++	}
++	if !info.RequiresPassword || info.Unlocked {
++		t.Fatalf("unexpected locked info: %#v", info)
++	}
++
++	contentStatus, _ := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/public-pages/"+settings.AccessKey+"/content",
++		"",
++		nil,
++	)
++	if contentStatus != http.StatusUnauthorized {
++		t.Fatalf("locked content status = %d, want %d", contentStatus, http.StatusUnauthorized)
++	}
++
++	unlockRequest := httptest.NewRequest(
++		http.MethodPost,
++		"/api/public-pages/"+settings.AccessKey+"/unlock",
++		bytes.NewReader(mustJSON(t, map[string]string{"password": "secret-1"})),
++	)
++	unlockRequest.Header.Set("Content-Type", "application/json")
++	unlockRecorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(unlockRecorder, unlockRequest)
++	if unlockRecorder.Code != http.StatusOK {
++		t.Fatalf("unlock status = %d, body = %s", unlockRecorder.Code, unlockRecorder.Body.String())
++	}
++	var publicCookie *http.Cookie
++	for _, cookie := range unlockRecorder.Result().Cookies() {
++		if len(cookie.Name) > len("akmd_public_") && cookie.Name[:len("akmd_public_")] == "akmd_public_" {
++			publicCookie = cookie
++			break
++		}
++	}
++	if publicCookie == nil {
++		t.Fatal("unlock response did not set a public page cookie")
++	}
++
++	unlockedStatus, unlockedBody := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/public-pages/"+settings.AccessKey+"/content",
++		"",
++		nil,
++	)
++	if unlockedStatus != http.StatusUnauthorized {
++		t.Fatalf("cookie-less content status = %d, want %d", unlockedStatus, http.StatusUnauthorized)
++	}
++	_ = unlockedBody
++	request := httptest.NewRequest(
++		http.MethodGet,
++		"/api/public-pages/"+settings.AccessKey+"/content",
++		nil,
++	)
++	request.AddCookie(publicCookie)
++	contentRecorder := httptest.NewRecorder()
++	application.Handler().ServeHTTP(contentRecorder, request)
++	if contentRecorder.Code != http.StatusOK {
++		t.Fatalf("unlocked content status = %d, body = %s", contentRecorder.Code, contentRecorder.Body.String())
++	}
++
++	if status := doTestRequest(
++		t,
++		application,
++		http.MethodDelete,
++		"/api/spaces/"+space.Slug+"/pages/"+page.ID+"/publication",
++		token,
++		nil,
++	); status != http.StatusNoContent {
++		t.Fatalf("unpublish status = %d, want %d", status, http.StatusNoContent)
++	}
++	missingStatus, _ := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/public-pages/"+settings.AccessKey,
++		"",
++		nil,
++	)
++	if missingStatus != http.StatusNotFound {
++		t.Fatalf("unpublished info status = %d, want %d", missingStatus, http.StatusNotFound)
++	}
++	missingPageStatus, _ := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodPut,
++		"/api/spaces/"+space.Slug+"/pages/00000000000000000000000000000000/publication",
++		token,
++		bytes.NewReader(mustJSON(t, map[string]any{"allow_subpages": false})),
++	)
++	if missingPageStatus != http.StatusNotFound {
++		t.Fatalf("publish missing page status = %d, want %d", missingPageStatus, http.StatusNotFound)
++	}
++}
++
++func mustJSON(t *testing.T, value any) []byte {
++	t.Helper()
++	data, err := json.Marshal(value)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return data
++}
+diff --git a/backend/internal/handler/public_page_handler.go b/backend/internal/handler/public_page_handler.go
+new file mode 100644
+index 0000000..1982894
+--- /dev/null
++++ b/backend/internal/handler/public_page_handler.go
+@@ -0,0 +1,237 @@
++package handler
++
++import (
++	"encoding/json"
++	"errors"
++	"math"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++
++	"github.com/alwaysking/akmdlibrary/internal/middleware"
++	"github.com/alwaysking/akmdlibrary/internal/model"
++	"github.com/alwaysking/akmdlibrary/internal/service"
++)
++
++const publicPageMaxAgeSeconds = int(12 * time.Hour / time.Second)
++
++type PublicPageHandler struct {
++	publicService *service.PublicPageService
++	assetService  *service.AssetService
++}
++
++func NewPublicPageHandler(
++	publicService *service.PublicPageService,
++	assetService *service.AssetService,
++) *PublicPageHandler {
++	return &PublicPageHandler{
++		publicService: publicService,
++		assetService:  assetService,
++	}
++}
++
++func (h *PublicPageHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
++	settings, err := h.publicService.GetSettings(
++		chi.URLParam(r, "slug"),
++		chi.URLParam(r, "id"),
++	)
++	if err != nil {
++		writePublicJSONError(w, http.StatusNotFound, "not_found")
++		return
++	}
++	writePublicJSON(w, http.StatusOK, settings)
++}
++
++func (h *PublicPageHandler) Publish(w http.ResponseWriter, r *http.Request) {
++	var req model.UpdatePublicPageRequest
++	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writePublicJSONError(w, http.StatusBadRequest, "invalid_request")
++		return
++	}
++	settings, err := h.publicService.Publish(
++		chi.URLParam(r, "slug"),
++		chi.URLParam(r, "id"),
++		&req,
++		middleware.GetUserID(r),
++	)
++	if err != nil {
++		switch {
++		case errors.Is(err, service.ErrPublicPasswordTooShort):
++			writePublicJSONError(w, http.StatusBadRequest, "invalid_password_length")
++		case errors.Is(err, service.ErrPublicConflictingConfig):
++			writePublicJSONError(w, http.StatusBadRequest, "invalid_request")
++		case errors.Is(err, service.ErrPublicPageNotFound):
++			writePublicJSONError(w, http.StatusNotFound, "not_found")
++		default:
++			writePublicJSONError(w, http.StatusInternalServerError, "publish_failed")
++		}
++		return
++	}
++	writePublicJSON(w, http.StatusOK, settings)
++}
++
++func (h *PublicPageHandler) Unpublish(w http.ResponseWriter, r *http.Request) {
++	err := h.publicService.Unpublish(
++		chi.URLParam(r, "slug"),
++		chi.URLParam(r, "id"),
++	)
++	if err != nil {
++		writePublicJSONError(w, http.StatusNotFound, "not_found")
++		return
++	}
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func (h *PublicPageHandler) Info(w http.ResponseWriter, r *http.Request) {
++	accessKey := chi.URLParam(r, "accessKey")
++	info, err := h.publicService.Info(accessKey, publicSessionToken(r, accessKey))
++	if err != nil {
++		writePublicJSONError(w, http.StatusNotFound, "not_found")
++		return
++	}
++	setPublicNoCacheHeaders(w)
++	writePublicJSON(w, http.StatusOK, info)
++}
++
++func (h *PublicPageHandler) Unlock(w http.ResponseWriter, r *http.Request) {
++	accessKey := chi.URLParam(r, "accessKey")
++	var req struct {
++		Password string `json:"password"`
++	}
++	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writePublicJSONError(w, http.StatusBadRequest, "invalid_request")
++		return
++	}
++	token, retryAfter, err := h.publicService.Unlock(
++		accessKey,
++		req.Password,
++		requestClientIP(r),
++	)
++	if err != nil {
++		switch {
++		case errors.Is(err, service.ErrPublicTooManyAttempts):
++			retrySeconds := int(math.Ceil(retryAfter.Seconds()))
++			if retrySeconds < 1 {
++				retrySeconds = 1
++			}
++			w.Header().Set("Retry-After", strconv.Itoa(retrySeconds))
++			writePublicJSONError(w, http.StatusTooManyRequests, "too_many_attempts")
++		case errors.Is(err, service.ErrPublicInvalidPassword):
++			writePublicJSONError(w, http.StatusUnauthorized, "invalid_password")
++		default:
++			writePublicJSONError(w, http.StatusNotFound, "not_found")
++		}
++		return
++	}
++	if token != "" {
++		setPublicSessionCookie(w, r, accessKey, token, publicPageMaxAgeSeconds)
++	}
++	setPublicNoCacheHeaders(w)
++	writePublicJSON(w, http.StatusOK, model.PublicPageUnlockResponse{Unlocked: true})
++}
++
++func (h *PublicPageHandler) Content(w http.ResponseWriter, r *http.Request) {
++	h.content(w, r, false)
++}
++
++func (h *PublicPageHandler) SubpageContent(w http.ResponseWriter, r *http.Request) {
++	h.content(w, r, true)
++}
++
++func (h *PublicPageHandler) content(w http.ResponseWriter, r *http.Request, isSubpage bool) {
++	accessKey := chi.URLParam(r, "accessKey")
++	targetPageID := ""
++	if isSubpage {
++		targetPageID = chi.URLParam(r, "pageID")
++	}
++	content, err := h.publicService.GetContent(
++		accessKey,
++		targetPageID,
++		publicSessionToken(r, accessKey),
++	)
++	if err != nil {
++		switch {
++		case errors.Is(err, service.ErrPublicPasswordRequired):
++			writePublicJSONError(w, http.StatusUnauthorized, "password_required")
++		case errors.Is(err, service.ErrPublicPageNotFound):
++			writePublicJSONError(w, http.StatusNotFound, "not_found")
++		default:
++			writePublicJSONError(w, http.StatusInternalServerError, "load_failed")
++		}
++		return
++	}
++	setPublicNoCacheHeaders(w)
++	writePublicJSON(w, http.StatusOK, content)
++}
++
++func (h *PublicPageHandler) ServeAsset(w http.ResponseWriter, r *http.Request) {
++	accessKey := chi.URLParam(r, "accessKey")
++	targetPageID := chi.URLParam(r, "pageID")
++	assetPath := chi.URLParam(r, "*")
++	spaceSlug, pageID, err := h.publicService.ResolveAsset(
++		accessKey,
++		targetPageID,
++		publicSessionToken(r, accessKey),
++	)
++	if err != nil {
++		switch {
++		case errors.Is(err, service.ErrPublicPasswordRequired):
++			writePublicJSONError(w, http.StatusUnauthorized, "password_required")
++		case errors.Is(err, service.ErrPublicPageNotFound):
++			writePublicJSONError(w, http.StatusNotFound, "not_found")
++		default:
++			writePublicJSONError(w, http.StatusInternalServerError, "load_failed")
++		}
++		return
++	}
++	filePath, err := h.assetService.GetAssetPath(spaceSlug, pageID, assetPath)
++	if err != nil {
++		http.Error(w, "Asset not found", http.StatusNotFound)
++		return
++	}
++	w.Header().Set("Cache-Control", "private, max-age=300")
++	serveUserFile(w, r, filePath, userFilesInlineMedia)
++}
++
++func publicSessionToken(r *http.Request, accessKey string) string {
++	cookie, err := r.Cookie(publicSessionCookieName(accessKey))
++	if err != nil {
++		return ""
++	}
++	return cookie.Value
++}
++
++func setPublicSessionCookie(w http.ResponseWriter, r *http.Request, accessKey, token string, maxAge int) {
++	http.SetCookie(w, &http.Cookie{
++		Name:     publicSessionCookieName(accessKey),
++		Value:    token,
++		Path:     "/api/public-pages/" + accessKey,
++		MaxAge:   maxAge,
++		HttpOnly: true,
++		SameSite: http.SameSiteLaxMode,
++		Secure:   isSecureRequest(r),
++	})
++}
++
++func publicSessionCookieName(accessKey string) string {
++	return "akmd_public_" + accessKey
++}
++
++func setPublicNoCacheHeaders(w http.ResponseWriter) {
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("Referrer-Policy", "no-referrer")
++}
++
++func writePublicJSON(w http.ResponseWriter, status int, value any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(value)
++}
++
++func writePublicJSONError(w http.ResponseWriter, status int, code string) {
++	writePublicJSON(w, status, map[string]string{"error": code})
++}
+diff --git a/backend/internal/model/public_page.go b/backend/internal/model/public_page.go
+new file mode 100644
+index 0000000..d968a0a
+--- /dev/null
++++ b/backend/internal/model/public_page.go
+@@ -0,0 +1,50 @@
++package model
++
++import "time"
++
++type PublicPage struct {
++	ID            int64     `json:"-" db:"id"`
++	AccessKey     string    `json:"access_key" db:"access_key"`
++	SpaceID       int       `json:"-" db:"space_id"`
++	PageID        string    `json:"-" db:"page_id"`
++	PasswordHash  string    `json:"-" db:"password_hash"`
++	AllowSubpages bool      `json:"allow_subpages" db:"allow_subpages"`
++	AuthVersion   int       `json:"-" db:"auth_version"`
++	CreatedBy     int       `json:"-" db:"created_by"`
++	CreatedAt     time.Time `json:"created_at" db:"created_at"`
++	UpdatedAt     time.Time `json:"updated_at" db:"updated_at"`
++}
++
++type PublicPageSettings struct {
++	Published     bool   `json:"published"`
++	URL           string `json:"url,omitempty"`
++	AccessKey     string `json:"access_key,omitempty"`
++	HasPassword   bool   `json:"has_password"`
++	AllowSubpages bool   `json:"allow_subpages"`
++}
++
++type UpdatePublicPageRequest struct {
++	Password      *string `json:"password"`
++	ClearPassword bool    `json:"clear_password"`
++	AllowSubpages *bool   `json:"allow_subpages"`
++}
++
++type PublicPageInfo struct {
++	AccessKey        string `json:"access_key"`
++	RequiresPassword bool   `json:"requires_password"`
++	Unlocked         bool   `json:"unlocked"`
++}
++
++type PublicPageView struct {
++	ID            string `json:"id,omitempty"`
++	Title         string `json:"title"`
++	Icon          string `json:"icon,omitempty"`
++	CoverURL      string `json:"cover_url,omitempty"`
++	Content       string `json:"content"`
++	AllowSubpages bool   `json:"allow_subpages"`
++	IsRoot        bool   `json:"is_root"`
++}
++
++type PublicPageUnlockResponse struct {
++	Unlocked bool `json:"unlocked"`
++}
+diff --git a/backend/internal/repository/db.go b/backend/internal/repository/db.go
+index e815df4..9a0f3c6 100644
+--- a/backend/internal/repository/db.go
++++ b/backend/internal/repository/db.go
+@@ -10,7 +10,7 @@ import (
+ 	_ "github.com/mattn/go-sqlite3"
+ )
+ 
+-const CurrentSchemaVersion = 2
++const CurrentSchemaVersion = 3
+ 
+ type DB struct {
+ 	*sql.DB
+@@ -149,6 +149,21 @@ func (db *DB) migrate() error {
+ 			fetched_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+ 			expires_at DATETIME NOT NULL
+ 		)`,
++		`CREATE TABLE IF NOT EXISTS public_pages (
++			id INTEGER PRIMARY KEY AUTOINCREMENT,
++			access_key TEXT NOT NULL UNIQUE,
++			space_id INTEGER NOT NULL,
++			page_id TEXT NOT NULL,
++			password_hash TEXT NOT NULL DEFAULT '',
++			allow_subpages BOOLEAN NOT NULL DEFAULT 0,
++			auth_version INTEGER NOT NULL DEFAULT 1,
++			created_by INTEGER NOT NULL DEFAULT 0,
++			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
++			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
++			FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE,
++			UNIQUE(space_id, page_id)
++		)`,
++		`CREATE INDEX IF NOT EXISTS idx_public_pages_space_page ON public_pages(space_id, page_id)`,
+ 		`CREATE TABLE IF NOT EXISTS schema_migrations (
+ 			version INTEGER PRIMARY KEY,
+ 			applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+diff --git a/backend/internal/repository/public_page_repo.go b/backend/internal/repository/public_page_repo.go
+new file mode 100644
+index 0000000..20da875
+--- /dev/null
++++ b/backend/internal/repository/public_page_repo.go
+@@ -0,0 +1,135 @@
++package repository
++
++import (
++	"database/sql"
++	"fmt"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++)
++
++type PublicPageRepository struct {
++	db *sql.DB
++}
++
++func NewPublicPageRepository(db *sql.DB) *PublicPageRepository {
++	return &PublicPageRepository{db: db}
++}
++
++func (r *PublicPageRepository) Create(publicPage *model.PublicPage) (*model.PublicPage, error) {
++	result, err := r.db.Exec(
++		`INSERT INTO public_pages (
++			access_key, space_id, page_id, password_hash, allow_subpages, created_by
++		) VALUES (?, ?, ?, ?, ?, ?)`,
++		publicPage.AccessKey,
++		publicPage.SpaceID,
++		publicPage.PageID,
++		publicPage.PasswordHash,
++		publicPage.AllowSubpages,
++		publicPage.CreatedBy,
++	)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create public page: %w", err)
++	}
++	id, err := result.LastInsertId()
++	if err != nil {
++		return nil, fmt.Errorf("failed to read public page id: %w", err)
++	}
++	return r.GetByID(id)
++}
++
++func (r *PublicPageRepository) GetByID(id int64) (*model.PublicPage, error) {
++	row := r.db.QueryRow(
++		`SELECT id, access_key, space_id, page_id, password_hash, allow_subpages,
++			auth_version, created_by, created_at, updated_at
++		FROM public_pages WHERE id = ?`,
++		id,
++	)
++	return scanPublicPage(row)
++}
++
++func (r *PublicPageRepository) GetByAccessKey(accessKey string) (*model.PublicPage, error) {
++	row := r.db.QueryRow(
++		`SELECT id, access_key, space_id, page_id, password_hash, allow_subpages,
++			auth_version, created_by, created_at, updated_at
++		FROM public_pages WHERE access_key = ?`,
++		accessKey,
++	)
++	return scanPublicPage(row)
++}
++
++func (r *PublicPageRepository) GetByPage(spaceID int, pageID string) (*model.PublicPage, error) {
++	row := r.db.QueryRow(
++		`SELECT id, access_key, space_id, page_id, password_hash, allow_subpages,
++			auth_version, created_by, created_at, updated_at
++		FROM public_pages WHERE space_id = ? AND page_id = ?`,
++		spaceID,
++		pageID,
++	)
++	return scanPublicPage(row)
++}
++
++func (r *PublicPageRepository) UpdateSettings(
++	id int64,
++	passwordHash *string,
++	allowSubpages *bool,
++) (*model.PublicPage, error) {
++	query := `UPDATE public_pages SET updated_at = CURRENT_TIMESTAMP`
++	args := make([]any, 0, 5)
++	if passwordHash != nil {
++		query += `, password_hash = ?, auth_version = auth_version + 1`
++		args = append(args, *passwordHash)
++	}
++	if allowSubpages != nil {
++		query += `, allow_subpages = ?`
++		args = append(args, *allowSubpages)
++	}
++	query += ` WHERE id = ?`
++	args = append(args, id)
++
++	if _, err := r.db.Exec(query, args...); err != nil {
++		return nil, fmt.Errorf("failed to update public page: %w", err)
++	}
++	return r.GetByID(id)
++}
++
++func (r *PublicPageRepository) Delete(id int64) error {
++	result, err := r.db.Exec(`DELETE FROM public_pages WHERE id = ?`, id)
++	if err != nil {
++		return fmt.Errorf("failed to delete public page: %w", err)
++	}
++	rows, err := result.RowsAffected()
++	if err != nil {
++		return fmt.Errorf("failed to read deleted public page count: %w", err)
++	}
++	if rows == 0 {
++		return sql.ErrNoRows
++	}
++	return nil
++}
++
++type rowScanner interface {
++	Scan(dest ...any) error
++}
++
++func scanPublicPage(row rowScanner) (*model.PublicPage, error) {
++	publicPage := &model.PublicPage{}
++	err := row.Scan(
++		&publicPage.ID,
++		&publicPage.AccessKey,
++		&publicPage.SpaceID,
++		&publicPage.PageID,
++		&publicPage.PasswordHash,
++		&publicPage.AllowSubpages,
++		&publicPage.AuthVersion,
++		&publicPage.CreatedBy,
++		&publicPage.CreatedAt,
++		&publicPage.UpdatedAt,
++	)
++	if err == sql.ErrNoRows {
++		return nil, err
++	}
++	if err != nil {
++		return nil, fmt.Errorf("failed to read public page: %w", err)
++	}
++	return publicPage, nil
++}
+diff --git a/backend/internal/service/page_service.go b/backend/internal/service/page_service.go
+index e9944c3..d4e5c1b 100644
+--- a/backend/internal/service/page_service.go
++++ b/backend/internal/service/page_service.go
+@@ -555,6 +555,16 @@ func sortNodesByOrder(nodes []*model.PageNode) {
+ }
+ 
+ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, error) {
++	return s.getByID(spaceSlug, pageID, true)
++}
++
++// GetReadOnlyByID reads a page without updating recent access or repairing cached
++// file state. Public page requests must not mutate private workspace metadata.
++func (s *PageService) GetReadOnlyByID(spaceSlug string, pageID string) (*model.Page, error) {
++	return s.getByID(spaceSlug, pageID, false)
++}
++
++func (s *PageService) getByID(spaceSlug string, pageID string, sideEffects bool) (*model.Page, error) {
+ 	start := time.Now()
+ 	log.Printf("[page-debug] service.GetByID waiting-page-lock slug=%s pageID=%s", spaceSlug, pageID)
+ 	unlock := s.lockPage(pageID)
+@@ -584,8 +594,10 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
+ 		if os.IsNotExist(err) {
+ 			// 缓存行指向的文件已经不在磁盘上（历史删除遗留的孤儿行）。只清这一行，
+ 			// 子页面目录的缓存行不跟着删——它们的文件可能还在，下次拉树会按 ID 重建。
+-			if cleanupErr := repo.Delete(pageID); cleanupErr != nil {
+-				log.Printf("warning: failed to clean orphan page row %s (%s): %v", pageID, page.FilePath, cleanupErr)
++			if sideEffects {
++				if cleanupErr := repo.Delete(pageID); cleanupErr != nil {
++					log.Printf("warning: failed to clean orphan page row %s (%s): %v", pageID, page.FilePath, cleanupErr)
++				}
+ 			}
+ 			return nil, fmt.Errorf("page not found")
+ 		}
+@@ -599,7 +611,7 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
+ 	log.Printf("[page-debug] service.GetByID after-frontmatter.Parse slug=%s pageID=%s bodyBytes=%d fmID=%s elapsed=%s", spaceSlug, pageID, len(body), fm.ID, time.Since(start))
+ 
+ 	// Ensure frontmatter has the page ID (repair if missing)
+-	if fm.ID == "" {
++	if fm.ID == "" && sideEffects {
+ 		fm.ID = pageID
+ 		assembled := frontmatter.Render(fm, body)
+ 		log.Printf("[page-debug] service.GetByID before-repair-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
+@@ -632,22 +644,26 @@ func (s *PageService) GetByID(spaceSlug string, pageID string) (*model.Page, err
+ 
+ 	// Track page access for "recent" feature
+ 	log.Printf("[page-debug] service.GetByID before-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
+-	if err := repo.TouchAccess(pageID); err != nil {
+-		log.Printf("[page-debug] service.GetByID TouchAccess-error slug=%s pageID=%s err=%v elapsed=%s", spaceSlug, pageID, err, time.Since(start))
+-	} else {
+-		log.Printf("[page-debug] service.GetByID after-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
++	if sideEffects {
++		if err := repo.TouchAccess(pageID); err != nil {
++			log.Printf("[page-debug] service.GetByID TouchAccess-error slug=%s pageID=%s err=%v elapsed=%s", spaceSlug, pageID, err, time.Since(start))
++		} else {
++			log.Printf("[page-debug] service.GetByID after-TouchAccess slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
++		}
+ 	}
+ 
+ 	// Maintain subpage blocks: add missing, remove stale
+ 	log.Printf("[page-debug] service.GetByID before-maintainSubpageBlocks slug=%s pageID=%s filePath=%s contentBytes=%d elapsed=%s", spaceSlug, pageID, page.FilePath, len(page.Content), time.Since(start))
+-	maintained := s.maintainSubpageBlocks(page.Content, repo, page.FilePath)
+-	log.Printf("[page-debug] service.GetByID after-maintainSubpageBlocks slug=%s pageID=%s changed=%t maintainedBytes=%d elapsed=%s", spaceSlug, pageID, maintained != page.Content, len(maintained), time.Since(start))
+-	if maintained != page.Content {
+-		assembled := frontmatter.Render(fm, maintained)
+-		log.Printf("[page-debug] service.GetByID before-maintain-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
+-		diagWriteFile("GetByID.rewriteMaintain", filePath, assembled)
+-		page.Content = maintained
+-		log.Printf("[page-debug] service.GetByID after-maintain-write slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
++	if sideEffects {
++		maintained := s.maintainSubpageBlocks(page.Content, repo, page.FilePath)
++		log.Printf("[page-debug] service.GetByID after-maintainSubpageBlocks slug=%s pageID=%s changed=%t maintainedBytes=%d elapsed=%s", spaceSlug, pageID, maintained != page.Content, len(maintained), time.Since(start))
++		if maintained != page.Content {
++			assembled := frontmatter.Render(fm, maintained)
++			log.Printf("[page-debug] service.GetByID before-maintain-write slug=%s pageID=%s file=%s elapsed=%s", spaceSlug, pageID, filePath, time.Since(start))
++			diagWriteFile("GetByID.rewriteMaintain", filePath, assembled)
++			page.Content = maintained
++			log.Printf("[page-debug] service.GetByID after-maintain-write slug=%s pageID=%s elapsed=%s", spaceSlug, pageID, time.Since(start))
++		}
+ 	}
+ 
+ 	// fileContent blocks hydrate their content client-side via the files
+@@ -969,27 +985,40 @@ func (s *PageService) GetAssetPath(spaceSlug string, pageID string, assetPath st
+ 	}
+ 
+ 	pageDir := filepath.Dir(page.FilePath)
+-	fullPath := filepath.Join(s.docsDir, pageDir, "_assets", assetPath)
+-
+-	absPath, err := filepath.Abs(fullPath)
++	assetsDir, err := filepath.Abs(filepath.Join(s.docsDir, pageDir, "_assets"))
+ 	if err != nil {
+ 		return "", err
+ 	}
+-
+-	absDocsDir, err := filepath.Abs(s.docsDir)
++	assetPath = filepath.FromSlash(assetPath)
++	if filepath.IsAbs(assetPath) {
++		return "", errors.New("invalid asset path")
++	}
++	candidate := filepath.Clean(filepath.Join(assetsDir, assetPath))
++	relative, err := filepath.Rel(assetsDir, candidate)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-
+-	if !strings.HasPrefix(absPath, absDocsDir) {
++	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+ 		return "", errors.New("invalid asset path")
+ 	}
+ 
+-	if _, err := os.Stat(absPath); os.IsNotExist(err) {
++	resolvedAssetsDir, err := filepath.EvalSymlinks(assetsDir)
++	if err != nil {
++		return "", errors.New("asset not found")
++	}
++	resolvedPath, err := filepath.EvalSymlinks(candidate)
++	if err != nil {
+ 		return "", errors.New("asset not found")
+ 	}
++	resolvedRelative, err := filepath.Rel(resolvedAssetsDir, resolvedPath)
++	if err != nil {
++		return "", err
++	}
++	if resolvedRelative == ".." || strings.HasPrefix(resolvedRelative, ".."+string(filepath.Separator)) {
++		return "", errors.New("invalid asset path")
++	}
+ 
+-	return absPath, nil
++	return resolvedPath, nil
+ }
+ 
+ func (s *PageService) UploadAsset(spaceSlug string, pageID string, filename string, source io.Reader) (string, error) {
+diff --git a/backend/internal/service/public_page_service.go b/backend/internal/service/public_page_service.go
+new file mode 100644
+index 0000000..44100a5
+--- /dev/null
++++ b/backend/internal/service/public_page_service.go
+@@ -0,0 +1,551 @@
++package service
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	"golang.org/x/crypto/bcrypt"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++	"github.com/alwaysking/akmdlibrary/internal/repository"
++)
++
++var (
++	ErrPublicPageNotFound      = errors.New("public page not found")
++	ErrPublicPasswordRequired  = errors.New("public page password required")
++	ErrPublicInvalidPassword   = errors.New("invalid public page password")
++	ErrPublicTooManyAttempts   = errors.New("too many public page unlock attempts")
++	ErrPublicPasswordTooShort  = errors.New("public page password must contain 4 to 72 bytes")
++	ErrPublicConflictingConfig = errors.New("password and clear_password cannot be set together")
++)
++
++const (
++	publicAccessDuration = 12 * time.Hour
++)
++
++var (
++	publicSubpagePattern       = regexp.MustCompile(`(?m)^[ \t]*<sub-page\s+data-id="([a-f0-9]{32})"\s*></sub-page>[ \t]*$`)
++	publicLegacySubpagePattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*subpage:([a-f0-9]{32})\s*-->[ \t]*$`)
++	publicPageRefPattern       = regexp.MustCompile(`(?m)^[ \t]*<page-ref\s+data-id="([a-f0-9]{32})"\s*></page-ref>[ \t]*$`)
++	publicLegacyPageRefPattern = regexp.MustCompile(`(?m)^[ \t]*<!--\s*pageref:([a-f0-9]{32})\s*-->[ \t]*$`)
++	publicDatabasePattern      = regexp.MustCompile(`(?ms)^[ \t]*<database\b[^>]*>[ \t]*\n.*?^[ \t]*</database>[ \t]*$`)
++	publicSyncedMirrorPattern  = regexp.MustCompile(`(?m)^[ \t]*<sync-block\b[^>]*\/>[ \t]*$`)
++	publicSyncedSourcePattern  = regexp.MustCompile(`(?ms)^[ \t]*<sync-block\b[^>]*>[ \t]*\n.*?^[ \t]*</sync-block>[ \t]*$`)
++	publicFileContentPattern   = regexp.MustCompile(`(?m)^[ \t]*<content\s+file="[^"]*"\s+lang="[^"]*"\s*(?:/>|>.*?</content>)[ \t]*$`)
++	publicBookmarkPattern      = regexp.MustCompile(`(?m)^[ \t]*(?:<book-mark\s+data-url="[^"]+"\s*></book-mark>|<!--\s*bookmark:https?://.+?\s*-->)[ \t]*$`)
++	privatePageAssetPattern    = regexp.MustCompile(`(?i)(?:(?:[a-z][a-z0-9+.-]*:)?//[^/\s"'<>()]+)?/api/spaces/[^/\s"'<>()]+/pages/([a-f0-9]{32})/assets/([^\s"'<>()]+)`)
++	privatePageLinkPattern     = regexp.MustCompile(`/s/[^/\s)"'<>]+/p/([a-f0-9]{32})(?:[/?#][^\s)"'<>]*)?`)
++	blockedPageLinkPattern     = regexp.MustCompile(`\[([^\]\r\n]+)\]\(#public-page-link-unavailable(?:\s+"[^"]*")?\)`)
++)
++
++type PublicPageService struct {
++	repo          *repository.PublicPageRepository
++	spaceRepo     *repository.SpaceRepository
++	pageService   *PageService
++	secret        []byte
++	unlockLimiter *LoginLimiter
++	now           func() time.Time
++}
++
++func NewPublicPageService(
++	repo *repository.PublicPageRepository,
++	spaceRepo *repository.SpaceRepository,
++	pageService *PageService,
++	secret string,
++) *PublicPageService {
++	return &PublicPageService{
++		repo:          repo,
++		spaceRepo:     spaceRepo,
++		pageService:   pageService,
++		secret:        []byte(secret),
++		unlockLimiter: NewLoginLimiter(),
++		now:           time.Now,
++	}
++}
++
++func (s *PublicPageService) GetSettings(spaceSlug, pageID string) (*model.PublicPageSettings, error) {
++	space, page, err := s.resolvePrivatePage(spaceSlug, pageID)
++	if err != nil {
++		return nil, err
++	}
++	publicPage, err := s.repo.GetByPage(space.ID, page.ID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return &model.PublicPageSettings{}, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	return publicPageSettings(publicPage), nil
++}
++
++func (s *PublicPageService) Publish(
++	spaceSlug, pageID string,
++	req *model.UpdatePublicPageRequest,
++	userID int,
++) (*model.PublicPageSettings, error) {
++	if req.Password != nil && req.ClearPassword {
++		return nil, ErrPublicConflictingConfig
++	}
++	space, page, err := s.resolvePrivatePage(spaceSlug, pageID)
++	if err != nil {
++		return nil, err
++	}
++
++	passwordHash, hasPasswordChange, err := s.preparePassword(req.Password, req.ClearPassword)
++	if err != nil {
++		return nil, err
++	}
++
++	publicPage, err := s.repo.GetByPage(space.ID, page.ID)
++	if err != nil && !errors.Is(err, sql.ErrNoRows) {
++		return nil, err
++	}
++	if errors.Is(err, sql.ErrNoRows) {
++		accessKey, keyErr := newPublicAccessKey()
++		if keyErr != nil {
++			return nil, keyErr
++		}
++		allowSubpages := false
++		if req.AllowSubpages != nil {
++			allowSubpages = *req.AllowSubpages
++		}
++		publicPage, err = s.repo.Create(&model.PublicPage{
++			AccessKey:     accessKey,
++			SpaceID:       space.ID,
++			PageID:        page.ID,
++			PasswordHash:  passwordHash,
++			AllowSubpages: allowSubpages,
++			CreatedBy:     userID,
++		})
++		if err != nil {
++			return nil, err
++		}
++		return publicPageSettings(publicPage), nil
++	}
++
++	var passwordUpdate *string
++	if hasPasswordChange {
++		passwordUpdate = &passwordHash
++	}
++	var allowSubpagesUpdate *bool
++	if req.AllowSubpages != nil {
++		allowSubpagesUpdate = req.AllowSubpages
++	}
++	updated, err := s.repo.UpdateSettings(publicPage.ID, passwordUpdate, allowSubpagesUpdate)
++	if err != nil {
++		return nil, err
++	}
++	return publicPageSettings(updated), nil
++}
++
++func (s *PublicPageService) Unpublish(spaceSlug, pageID string) error {
++	space, page, err := s.resolvePrivatePage(spaceSlug, pageID)
++	if err != nil {
++		return err
++	}
++	publicPage, err := s.repo.GetByPage(space.ID, page.ID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	if err := s.repo.Delete(publicPage.ID); err != nil && !errors.Is(err, sql.ErrNoRows) {
++		return err
++	}
++	return nil
++}
++
++func (s *PublicPageService) Info(accessKey, sessionToken string) (*model.PublicPageInfo, error) {
++	publicPage, _, _, err := s.resolvePublicRoot(accessKey)
++	if err != nil {
++		return nil, err
++	}
++	unlocked := publicPage.PasswordHash == "" || s.verifySession(publicPage, sessionToken)
++	return &model.PublicPageInfo{
++		AccessKey:        publicPage.AccessKey,
++		RequiresPassword: publicPage.PasswordHash != "",
++		Unlocked:         unlocked,
++	}, nil
++}
++
++func (s *PublicPageService) Unlock(
++	accessKey, password, client string,
++) (sessionToken string, retryAfter time.Duration, err error) {
++	publicPage, _, _, resolveErr := s.resolvePublicRoot(accessKey)
++	if resolveErr != nil {
++		return "", 0, resolveErr
++	}
++	if publicPage.PasswordHash == "" {
++		return "", 0, nil
++	}
++	if retryAfter = s.unlockLimiter.RetryAfter(accessKey, client); retryAfter > 0 {
++		return "", retryAfter, ErrPublicTooManyAttempts
++	}
++	if bcrypt.CompareHashAndPassword([]byte(publicPage.PasswordHash), []byte(password)) != nil {
++		s.unlockLimiter.RecordFailure(accessKey, client)
++		return "", 0, ErrPublicInvalidPassword
++	}
++	s.unlockLimiter.RecordSuccess(accessKey, client)
++	sessionToken, err = s.createSession(publicPage)
++	return sessionToken, 0, err
++}
++
++func (s *PublicPageService) GetContent(accessKey, targetPageID, sessionToken string) (*model.PublicPageView, error) {
++	publicPage, space, root, err := s.resolvePublicRoot(accessKey)
++	if err != nil {
++		return nil, err
++	}
++	if publicPage.PasswordHash != "" && !s.verifySession(publicPage, sessionToken) {
++		return nil, ErrPublicPasswordRequired
++	}
++
++	target := root
++	if targetPageID != "" && targetPageID != root.ID {
++		target, err = s.pageService.GetReadOnlyByID(space.Slug, targetPageID)
++		if err != nil {
++			return nil, ErrPublicPageNotFound
++		}
++		if !publicPage.AllowSubpages || !isPublicDescendant(root, target) {
++			return nil, ErrPublicPageNotFound
++		}
++	}
++
++	content, err := s.sanitizePublicContent(publicPage, space, root, target.Content)
++	if err != nil {
++		return nil, err
++	}
++	view := &model.PublicPageView{
++		Title:         target.Title,
++		Icon:          s.rewritePublicAssetURL(publicPage, space, root, target.Icon),
++		CoverURL:      s.rewritePublicAssetURL(publicPage, space, root, target.CoverURL),
++		Content:       content,
++		AllowSubpages: publicPage.AllowSubpages,
++		IsRoot:        target.ID == root.ID,
++	}
++	if target.ID != root.ID {
++		view.ID = target.ID
++	}
++	return view, nil
++}
++
++func (s *PublicPageService) ResolveAsset(
++	accessKey, targetPageID, sessionToken string,
++) (spaceSlug string, pageID string, err error) {
++	publicPage, space, root, err := s.resolvePublicRoot(accessKey)
++	if err != nil {
++		return "", "", err
++	}
++	if publicPage.PasswordHash != "" && !s.verifySession(publicPage, sessionToken) {
++		return "", "", ErrPublicPasswordRequired
++	}
++
++	if targetPageID == root.ID {
++		return space.Slug, root.ID, nil
++	}
++	if !publicPage.AllowSubpages {
++		return "", "", ErrPublicPageNotFound
++	}
++	target, err := s.pageService.GetReadOnlyByID(space.Slug, targetPageID)
++	if err != nil || !isPublicDescendant(root, target) {
++		return "", "", ErrPublicPageNotFound
++	}
++	return space.Slug, target.ID, nil
++}
++
++func (s *PublicPageService) resolvePrivatePage(spaceSlug, pageID string) (*model.Space, *model.Page, error) {
++	space, err := s.spaceRepo.GetBySlug(spaceSlug)
++	if err != nil {
++		return nil, nil, ErrPublicPageNotFound
++	}
++	page, err := s.pageService.GetReadOnlyByID(space.Slug, pageID)
++	if err != nil {
++		return nil, nil, ErrPublicPageNotFound
++	}
++	return space, page, nil
++}
++
++func (s *PublicPageService) resolvePublicRoot(
++	accessKey string,
++) (*model.PublicPage, *model.Space, *model.Page, error) {
++	publicPage, err := s.repo.GetByAccessKey(accessKey)
++	if err != nil {
++		return nil, nil, nil, ErrPublicPageNotFound
++	}
++	space, err := s.spaceRepo.GetByID(publicPage.SpaceID)
++	if err != nil {
++		return nil, nil, nil, ErrPublicPageNotFound
++	}
++	root, err := s.pageService.GetReadOnlyByID(space.Slug, publicPage.PageID)
++	if err != nil {
++		return nil, nil, nil, ErrPublicPageNotFound
++	}
++	return publicPage, space, root, nil
++}
++
++func (s *PublicPageService) preparePassword(password *string, clear bool) (string, bool, error) {
++	if clear {
++		return "", true, nil
++	}
++	if password == nil {
++		return "", false, nil
++	}
++	if len([]byte(*password)) < 4 || len([]byte(*password)) > 72 {
++		return "", false, ErrPublicPasswordTooShort
++	}
++	hash, err := bcrypt.GenerateFromPassword([]byte(*password), bcrypt.DefaultCost)
++	if err != nil {
++		return "", false, fmt.Errorf("failed to hash public page password: %w", err)
++	}
++	return string(hash), true, nil
++}
++
++func (s *PublicPageService) createSession(publicPage *model.PublicPage) (string, error) {
++	expiresAt := s.now().Add(publicAccessDuration).Unix()
++	payload := publicPage.AccessKey + ":" + strconv.Itoa(publicPage.AuthVersion) + ":" + strconv.FormatInt(expiresAt, 10)
++	mac := hmac.New(sha256.New, s.secret)
++	_, _ = mac.Write([]byte(payload))
++	signature := mac.Sum(nil)
++	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(signature), nil
++}
++
++func (s *PublicPageService) verifySession(publicPage *model.PublicPage, token string) bool {
++	parts := strings.Split(token, ".")
++	if len(parts) != 2 || token == "" {
++		return false
++	}
++	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
++	if err != nil {
++		return false
++	}
++	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil {
++		return false
++	}
++	mac := hmac.New(sha256.New, s.secret)
++	_, _ = mac.Write(payload)
++	if !hmac.Equal(signature, mac.Sum(nil)) {
++		return false
++	}
++	segments := strings.Split(string(payload), ":")
++	if len(segments) != 3 {
++		return false
++	}
++	authVersion, err := strconv.Atoi(segments[1])
++	if err != nil {
++		return false
++	}
++	expiresAt, err := strconv.ParseInt(segments[2], 10, 64)
++	if err != nil {
++		return false
++	}
++	return segments[0] == publicPage.AccessKey &&
++		authVersion == publicPage.AuthVersion &&
++		expiresAt > s.now().Unix()
++}
++
++func (s *PublicPageService) sanitizePublicContent(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	content string,
++) (string, error) {
++	// Escape directives that may already exist in user-authored content before
++	// emitting the server-generated public directives below.
++	for _, directive := range []string{"public-link", "public-unavailable"} {
++		content = strings.ReplaceAll(content, "<"+directive, "&lt;"+directive)
++	}
++
++	content = publicDatabasePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++	content = publicSyncedSourcePattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++	content = publicSyncedMirrorPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++	content = publicFileContentPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++	content = publicBookmarkPattern.ReplaceAllString(content, "<public-unavailable data-kind=\"content\"></public-unavailable>")
++
++	content = s.replacePublicReference(
++		publicPage, space, root, content, publicSubpagePattern, "subpage", false,
++	)
++	content = s.replacePublicReference(
++		publicPage, space, root, content, publicLegacySubpagePattern, "subpage", false,
++	)
++	content = s.replacePublicReference(
++		publicPage, space, root, content, publicPageRefPattern, "page", true,
++	)
++	content = s.replacePublicReference(
++		publicPage, space, root, content, publicLegacyPageRefPattern, "page", true,
++	)
++	content = s.rewriteContentPageLinks(publicPage, space, root, content)
++	return s.rewriteContentAssetURLs(publicPage, space, root, content), nil
++}
++
++func (s *PublicPageService) replacePublicReference(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	content string,
++	pattern *regexp.Regexp,
++	kind string,
++	allowRoot bool,
++) string {
++	return pattern.ReplaceAllStringFunc(content, func(match string) string {
++		submatches := pattern.FindStringSubmatch(match)
++		if len(submatches) != 2 {
++			return "<public-unavailable data-kind=\"" + kind + "\"></public-unavailable>"
++		}
++		targetID := submatches[1]
++		target, err := s.pageService.GetReadOnlyByID(space.Slug, targetID)
++		if err != nil {
++			return "<public-unavailable data-kind=\"" + kind + "\"></public-unavailable>"
++		}
++		allowed := target.ID == root.ID && allowRoot
++		if !allowed && publicPage.AllowSubpages {
++			allowed = isPublicDescendant(root, target)
++		}
++		if !allowed {
++			return "<public-unavailable data-kind=\"" + kind + "\"></public-unavailable>"
++		}
++		return "<public-link data-kind=\"" + kind + "\" data-page-id=\"" + target.ID + "\"></public-link>"
++	})
++}
++
++func (s *PublicPageService) rewritePublicAssetURL(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	value string,
++) string {
++	if value == "" {
++		return ""
++	}
++	if !privatePageAssetPattern.MatchString(value) {
++		return value
++	}
++	return privatePageAssetPattern.ReplaceAllStringFunc(value, func(match string) string {
++		if !strings.HasPrefix(match, "/api/") {
++			return match
++		}
++		parts := privatePageAssetPattern.FindStringSubmatch(match)
++		if len(parts) != 3 {
++			return ""
++		}
++		targetID := parts[1]
++		if !s.publicAssetTargetAllowed(publicPage, space, root, targetID) {
++			return ""
++		}
++		return "/api/public-pages/" + publicPage.AccessKey + "/pages/" + targetID + "/assets/" + parts[2]
++	})
++}
++
++func (s *PublicPageService) rewriteContentAssetURLs(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	content string,
++) string {
++	return privatePageAssetPattern.ReplaceAllStringFunc(content, func(match string) string {
++		if !strings.HasPrefix(match, "/api/") {
++			return match
++		}
++		parts := privatePageAssetPattern.FindStringSubmatch(match)
++		if len(parts) != 3 {
++			return match
++		}
++		if !s.publicAssetTargetAllowed(publicPage, space, root, parts[1]) {
++			return "#public-page-unavailable"
++		}
++		return "/api/public-pages/" + publicPage.AccessKey + "/pages/" + parts[1] + "/assets/" + parts[2]
++	})
++}
++
++func (s *PublicPageService) rewriteContentPageLinks(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	content string,
++) string {
++	rewritten := privatePageLinkPattern.ReplaceAllStringFunc(content, func(match string) string {
++		parts := privatePageLinkPattern.FindStringSubmatch(match)
++		if len(parts) != 2 {
++			return "#public-page-link-unavailable"
++		}
++		targetID := parts[1]
++		if !s.publicLinkTargetAllowed(publicPage, space, root, targetID) {
++			return "#public-page-link-unavailable"
++		}
++		if targetID == root.ID {
++			return "/public/" + publicPage.AccessKey
++		}
++		return "/public/" + publicPage.AccessKey + "/" + targetID
++	})
++	return blockedPageLinkPattern.ReplaceAllString(rewritten, "$1")
++}
++
++func (s *PublicPageService) publicAssetTargetAllowed(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	targetID string,
++) bool {
++	if targetID == root.ID {
++		return true
++	}
++	if !publicPage.AllowSubpages {
++		return false
++	}
++	target, err := s.pageService.GetReadOnlyByID(space.Slug, targetID)
++	return err == nil && isPublicDescendant(root, target)
++}
++
++func (s *PublicPageService) publicLinkTargetAllowed(
++	publicPage *model.PublicPage,
++	space *model.Space,
++	root *model.Page,
++	targetID string,
++) bool {
++	if targetID == root.ID {
++		return true
++	}
++	if !publicPage.AllowSubpages {
++		return false
++	}
++	target, err := s.pageService.GetReadOnlyByID(space.Slug, targetID)
++	return err == nil && isPublicDescendant(root, target)
++}
++
++func isPublicDescendant(root, target *model.Page) bool {
++	if root == nil || target == nil || root.ID == target.ID {
++		return false
++	}
++	rootPath := filepath.ToSlash(root.FilePath)
++	targetPath := filepath.ToSlash(target.FilePath)
++	rootPrefix := strings.TrimSuffix(rootPath, ".md") + "/"
++	return strings.HasPrefix(targetPath, rootPrefix) && strings.HasSuffix(targetPath, ".md")
++}
++
++func publicPageSettings(publicPage *model.PublicPage) *model.PublicPageSettings {
++	return &model.PublicPageSettings{
++		Published:     true,
++		URL:           "/public/" + publicPage.AccessKey,
++		AccessKey:     publicPage.AccessKey,
++		HasPassword:   publicPage.PasswordHash != "",
++		AllowSubpages: publicPage.AllowSubpages,
++	}
++}
++
++func newPublicAccessKey() (string, error) {
++	random := make([]byte, 24)
++	if _, err := rand.Read(random); err != nil {
++		return "", fmt.Errorf("failed to generate public page access key: %w", err)
++	}
++	return base64.RawURLEncoding.EncodeToString(random), nil
++}
+diff --git a/backend/internal/service/public_page_service_test.go b/backend/internal/service/public_page_service_test.go
+new file mode 100644
+index 0000000..f4a7b4f
+--- /dev/null
++++ b/backend/internal/service/public_page_service_test.go
+@@ -0,0 +1,226 @@
++package service
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/alwaysking/akmdlibrary/internal/model"
++	"github.com/alwaysking/akmdlibrary/internal/repository"
++)
++
++func newPublicPageServiceTest(t *testing.T) (*PublicPageService, *PageService, string) {
++	t.Helper()
++	root := t.TempDir()
++	docsDir := filepath.Join(root, "docs")
++	if err := os.MkdirAll(filepath.Join(docsDir, "docs"), 0755); err != nil {
++		t.Fatal(err)
++	}
++	dataDir := filepath.Join(root, "data")
++	if err := os.MkdirAll(dataDir, 0755); err != nil {
++		t.Fatal(err)
++	}
++	db, err := repository.NewDB(dataDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		_ = db.Close()
++	})
++
++	spaceRepo := repository.NewSpaceRepository(db)
++	if _, err := spaceRepo.Create(&model.CreateSpaceRequest{Name: "Docs"}, "docs"); err != nil {
++		t.Fatal(err)
++	}
++	publicRepo := repository.NewPublicPageRepository(db.DB)
++	pageService := NewPageService(docsDir)
++	publicService := NewPublicPageService(publicRepo, spaceRepo, pageService, "test-secret")
++	return publicService, pageService, docsDir
++}
++
++func createPublicPageTest(t *testing.T, pageService *PageService, title, parentID string) *model.Page {
++	t.Helper()
++	req := &model.CreatePageRequest{Title: title}
++	if parentID != "" {
++		req.ParentID = &parentID
++	}
++	page, err := pageService.Create("docs", req, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return page
++}
++
++func TestPublicPageSanitizesSubpagesAndUnsupportedBlocks(t *testing.T) {
++	publicService, pageService, _ := newPublicPageServiceTest(t)
++	root := createPublicPageTest(t, pageService, "公开根页面", "")
++	child := createPublicPageTest(t, pageService, "子页面", root.ID)
++	unrelated := createPublicPageTest(t, pageService, "非公开页面", "")
++
++	content := strings.Join([]string{
++		"# 正文",
++		"<sub-page data-id=\"" + child.ID + "\"></sub-page>",
++		"正文中的[子页面链接](/s/docs/p/" + child.ID + ")",
++		"<page-ref data-id=\"" + unrelated.ID + "\"></page-ref>",
++		"<database src=\"/api/spaces/docs/databases/private\">",
++		"secret rows",
++		"</database>",
++	}, "\n")
++	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
++		t.Fatal(err)
++	}
++
++	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	view, err := publicService.GetContent(settings.AccessKey, "", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(view.Content, child.ID) || strings.Contains(view.Content, unrelated.ID) {
++		t.Fatalf("public content leaked internal page ids: %q", view.Content)
++	}
++	if strings.Contains(view.Content, "](/s/") || strings.Contains(view.Content, "#public-page-link-unavailable") {
++		t.Fatalf("blocked inline page link was retained: %q", view.Content)
++	}
++	if strings.Contains(view.Content, "secret rows") || strings.Contains(view.Content, "<database") {
++		t.Fatalf("public content leaked database block: %q", view.Content)
++	}
++	if got := strings.Count(view.Content, "<public-unavailable data-kind=\"subpage\"></public-unavailable>"); got != 1 {
++		t.Fatalf("blocked subpage count = %d, content = %q", got, view.Content)
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, child.ID, ""); !errors.Is(err, ErrPublicPageNotFound) {
++		t.Fatalf("child access error = %v, want ErrPublicPageNotFound", err)
++	}
++
++	allow := true
++	settings, err = publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{AllowSubpages: &allow}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	view, err = publicService.GetContent(settings.AccessKey, "", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(view.Content, `<public-link data-kind="subpage" data-page-id="`+child.ID+`"></public-link>`) {
++		t.Fatalf("allowed subpage was not linked: %q", view.Content)
++	}
++	if !strings.Contains(view.Content, "[子页面链接](/public/"+settings.AccessKey+"/"+child.ID+")") {
++		t.Fatalf("allowed inline page link was not rewritten: %q", view.Content)
++	}
++	if strings.Contains(view.Content, unrelated.ID) {
++		t.Fatalf("unrelated page leaked while subpages are allowed: %q", view.Content)
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, child.ID, ""); err != nil {
++		t.Fatalf("allowed child was denied: %v", err)
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, unrelated.ID, ""); !errors.Is(err, ErrPublicPageNotFound) {
++		t.Fatalf("unrelated page access error = %v, want ErrPublicPageNotFound", err)
++	}
++}
++
++func TestPublicPagePasswordSessionsAndRepublish(t *testing.T) {
++	publicService, pageService, _ := newPublicPageServiceTest(t)
++	root := createPublicPageTest(t, pageService, "密码页面", "")
++	password := "secret-1"
++	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{
++		Password: &password,
++	}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !settings.HasPassword {
++		t.Fatal("published page should have a password")
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, "", ""); !errors.Is(err, ErrPublicPasswordRequired) {
++		t.Fatalf("locked content error = %v, want ErrPublicPasswordRequired", err)
++	}
++	if _, _, err := publicService.Unlock(settings.AccessKey, "wrong", "client-1"); !errors.Is(err, ErrPublicInvalidPassword) {
++		t.Fatalf("wrong password error = %v, want ErrPublicInvalidPassword", err)
++	}
++	token, _, err := publicService.Unlock(settings.AccessKey, password, "client-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, "", token); err != nil {
++		t.Fatalf("unlocked content failed: %v", err)
++	}
++
++	newPassword := "secret-2"
++	if _, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{
++		Password: &newPassword,
++	}, 1); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := publicService.GetContent(settings.AccessKey, "", token); !errors.Is(err, ErrPublicPasswordRequired) {
++		t.Fatalf("old session remained valid after password change: %v", err)
++	}
++
++	oldAccessKey := settings.AccessKey
++	if err := publicService.Unpublish("docs", root.ID); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := publicService.Info(oldAccessKey, ""); !errors.Is(err, ErrPublicPageNotFound) {
++		t.Fatalf("old address error = %v, want ErrPublicPageNotFound", err)
++	}
++	replacement, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if replacement.AccessKey == oldAccessKey {
++		t.Fatal("republish reused the invalidated access key")
++	}
++}
++
++func TestPublicPageEscapesUserAuthoredDirectives(t *testing.T) {
++	publicService, pageService, docsDir := newPublicPageServiceTest(t)
++	root := createPublicPageTest(t, pageService, "根页面", "")
++	externalAssetURL := "HTTPS://CDN.EXAMPLE.COM/api/spaces/docs/pages/" + root.ID + "/assets/image.png"
++	content := "<public-link data-page-id=\"0123456789abcdef0123456789abcdef\"></public-link>\n" +
++		externalAssetURL
++	if _, err := pageService.Update("docs", root.ID, &model.UpdatePageRequest{Content: content}); err != nil {
++		t.Fatal(err)
++	}
++	settings, err := publicService.Publish("docs", root.ID, &model.UpdatePublicPageRequest{}, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	view, err := publicService.GetContent(settings.AccessKey, "", "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(view.Content, "<public-link") {
++		t.Fatalf("user-authored public directive was not escaped: %q", view.Content)
++	}
++	if !strings.Contains(view.Content, externalAssetURL) {
++		t.Fatalf("external asset URL was rewritten: %q", view.Content)
++	}
++
++	assetsDir := filepath.Join(docsDir, "docs", "_assets")
++	if err := os.MkdirAll(assetsDir, 0755); err != nil {
++		t.Fatal(err)
++	}
++	secretPath := filepath.Join(docsDir, "docs", "secret.txt")
++	if err := os.WriteFile(secretPath, []byte("outside assets"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	validAssetPath := filepath.Join(assetsDir, "allowed.txt")
++	if err := os.WriteFile(validAssetPath, []byte("allowed asset"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	if resolved, err := pageService.GetAssetPath("docs", root.ID, "allowed.txt"); err != nil || filepath.Base(resolved) != "allowed.txt" {
++		t.Fatalf("valid asset path = %q, err = %v", resolved, err)
++	}
++	if _, err := pageService.GetAssetPath("docs", root.ID, "../secret.txt"); err == nil {
++		t.Fatal("public page asset path traversal was accepted")
++	}
++	if err := os.Symlink(secretPath, filepath.Join(assetsDir, "linked-secret.txt")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := pageService.GetAssetPath("docs", root.ID, "linked-secret.txt"); err == nil {
++		t.Fatal("public page asset symlink escape was accepted")
++	}
++}
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 1ac858b..5958643 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -14,6 +14,7 @@ import DatabasesPage from './pages/DatabasesPage';
+ import DatabaseDetailPage from './pages/DatabaseDetailPage';
+ import DatabaseRowPage from './pages/DatabaseRowPage';
+ import EmbedDatabaseRowPage from './pages/EmbedDatabaseRowPage';
++import PublicPagePage from './pages/PublicPagePage';
+ import PersonalHomePage from './pages/PersonalHomePage';
+ import PersonalDocsPage from './pages/PersonalDocsPage';
+ import PersonalTodosPage from './pages/PersonalTodosPage';
+@@ -126,6 +127,8 @@ function App() {
+               path="/login"
+               element={!isAuthenticated ? <LoginPage /> : <HomeRedirect />}
+             />
++            <Route path="/public/:accessKey" element={<PublicPagePage />} />
++            <Route path="/public/:accessKey/:pageId" element={<PublicPagePage />} />
+             <Route
+               path="/s/:spaceSlug"
+               element={
+diff --git a/frontend/src/api/publicPages.ts b/frontend/src/api/publicPages.ts
+new file mode 100644
+index 0000000..0b4d966
+--- /dev/null
++++ b/frontend/src/api/publicPages.ts
+@@ -0,0 +1,110 @@
++import apiClient from './client';
++
++export interface PublicPageSettings {
++  published: boolean;
++  url?: string;
++  access_key?: string;
++  has_password: boolean;
++  allow_subpages: boolean;
++}
++
++export interface UpdatePublicPageSettings {
++  password?: string;
++  clear_password?: boolean;
++  allow_subpages?: boolean;
++}
++
++export interface PublicPageInfo {
++  access_key: string;
++  requires_password: boolean;
++  unlocked: boolean;
++}
++
++export interface PublicPageView {
++  id?: string;
++  title: string;
++  icon?: string;
++  cover_url?: string;
++  content: string;
++  allow_subpages: boolean;
++  is_root: boolean;
++}
++
++export class PublicPageApiError extends Error {
++  status: number;
++  code: string;
++
++  constructor(status: number, code: string) {
++    super(code);
++    this.name = 'PublicPageApiError';
++    this.status = status;
++    this.code = code;
++  }
++}
++
++async function publicRequest<T>(path: string, init?: RequestInit): Promise<T> {
++  const response = await fetch(`/api${path}`, {
++    credentials: 'same-origin',
++    ...init,
++    headers: {
++      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
++      ...init?.headers,
++    },
++  });
++  if (!response.ok) {
++    let code = 'request_failed';
++    try {
++      const payload = await response.json();
++      code = payload?.error || code;
++    } catch {
++      // The status code is enough when a proxy returns a non-JSON error.
++    }
++    throw new PublicPageApiError(response.status, code);
++  }
++  return response.json() as Promise<T>;
++}
++
++export const publicationApi = {
++  get: async (spaceSlug: string, pageId: string): Promise<PublicPageSettings> => {
++    const response = await apiClient.get<PublicPageSettings>(
++      `/spaces/${spaceSlug}/pages/${pageId}/publication`,
++    );
++    return response.data;
++  },
++
++  update: async (
++    spaceSlug: string,
++    pageId: string,
++    data: UpdatePublicPageSettings,
++  ): Promise<PublicPageSettings> => {
++    const response = await apiClient.put<PublicPageSettings>(
++      `/spaces/${spaceSlug}/pages/${pageId}/publication`,
++      data,
++    );
++    return response.data;
++  },
++
++  unpublish: async (spaceSlug: string, pageId: string): Promise<void> => {
++    await apiClient.delete(`/spaces/${spaceSlug}/pages/${pageId}/publication`);
++  },
++};
++
++export const publicPagesApi = {
++  getInfo: (accessKey: string): Promise<PublicPageInfo> => (
++    publicRequest<PublicPageInfo>(`/public-pages/${encodeURIComponent(accessKey)}`)
++  ),
++
++  unlock: (accessKey: string, password: string): Promise<{ unlocked: boolean }> => (
++    publicRequest(`/public-pages/${encodeURIComponent(accessKey)}/unlock`, {
++      method: 'POST',
++      body: JSON.stringify({ password }),
++    })
++  ),
++
++  getContent: (accessKey: string, pageId?: string): Promise<PublicPageView> => {
++    const path = pageId
++      ? `/public-pages/${encodeURIComponent(accessKey)}/pages/${encodeURIComponent(pageId)}/content`
++      : `/public-pages/${encodeURIComponent(accessKey)}/content`;
++    return publicRequest<PublicPageView>(path);
++  },
++};
+diff --git a/frontend/src/components/PublicPage/PublicBlockSpecs.tsx b/frontend/src/components/PublicPage/PublicBlockSpecs.tsx
+new file mode 100644
+index 0000000..6bea910
+--- /dev/null
++++ b/frontend/src/components/PublicPage/PublicBlockSpecs.tsx
+@@ -0,0 +1,64 @@
++import { createReactBlockSpec } from '@blocknote/react';
++import { FileText, Lock, ShieldAlert } from 'lucide-react';
++import { Link, useParams } from 'react-router-dom';
++
++function PublicLinkComponent({ block }: any) {
++  const { accessKey } = useParams<{ accessKey: string }>();
++  const pageId = block.props.pageId || '';
++  if (!accessKey || !pageId) return null;
++
++  return (
++    <div className="py-1">
++      <Link
++        to={`/public/${accessKey}/${encodeURIComponent(pageId)}`}
++        className="flex w-full items-center gap-2 rounded-md border border-notion-border bg-white px-3 py-2 text-sm text-notion-text no-underline transition-colors hover:bg-notion-hover"
++      >
++        <FileText className="h-4 w-4 shrink-0 text-notion-textSecondary" strokeWidth={1.7} />
++        <span className="underline decoration-notion-border underline-offset-4">
++          {block.props.kind === 'page' ? '查看公开页面' : '打开公开子页面'}
++        </span>
++      </Link>
++    </div>
++  );
++}
++
++const UNAVAILABLE_LABELS: Record<string, string> = {
++  subpage: '此子页面未公开',
++  page: '此页面链接未公开',
++  content: '此内容暂不支持公开访问',
++};
++
++function PublicUnavailableComponent({ block }: any) {
++  const label = UNAVAILABLE_LABELS[block.props.kind] || UNAVAILABLE_LABELS.content;
++  const Icon = block.props.kind === 'content' ? ShieldAlert : Lock;
++
++  return (
++    <div className="my-1 flex select-none items-center gap-2 rounded-md border border-dashed border-notion-border bg-notion-sidebarBg px-3 py-2 text-sm text-notion-textSecondary">
++      <Icon className="h-4 w-4 shrink-0" strokeWidth={1.7} />
++      <span>{label}</span>
++    </div>
++  );
++}
++
++export const PublicLinkBlockSpec = createReactBlockSpec(
++  {
++    type: 'publicLink',
++    propSchema: {
++      pageId: { default: '' },
++      kind: { default: 'navigation' },
++    },
++    content: 'none',
++  },
++  { render: PublicLinkComponent },
++);
++
++export const PublicUnavailableBlockSpec = createReactBlockSpec(
++  {
++    type: 'publicUnavailable',
++    propSchema: {
++      kind: { default: 'content' },
++    },
++    content: 'none',
++  },
++  { render: PublicUnavailableComponent },
++);
+diff --git a/frontend/src/components/PublicPage/PublicContentRenderer.tsx b/frontend/src/components/PublicPage/PublicContentRenderer.tsx
+new file mode 100644
+index 0000000..814a1cd
+--- /dev/null
++++ b/frontend/src/components/PublicPage/PublicContentRenderer.tsx
+@@ -0,0 +1,59 @@
++import { useMemo } from 'react';
++import {
++  BlockNoteSchema,
++  defaultBlockSpecs,
++  defaultInlineContentSpecs,
++} from '@blocknote/core';
++import { BlockNoteViewRaw, useCreateBlockNote } from '@blocknote/react';
++import '@blocknote/react/style.css';
++
++import { markdownToBlocks } from '../../utils/markdown';
++import { MarkBlockSpec } from '../Editor/MarkBlock';
++import { ColumnBlockSpec, ColumnListBlockSpec } from '../Editor/ColumnListBlock';
++import { InlineCheckboxSpec } from '../Editor/InlineCheckbox';
++import {
++  PublicLinkBlockSpec,
++  PublicUnavailableBlockSpec,
++} from './PublicBlockSpecs';
++
++interface PublicContentRendererProps {
++  content: string;
++  resetKey: string;
++}
++
++export default function PublicContentRenderer({ content, resetKey }: PublicContentRendererProps) {
++  const schema = useMemo(() => BlockNoteSchema.create({
++    blockSpecs: {
++      ...defaultBlockSpecs,
++      mark: MarkBlockSpec(),
++      column_list: ColumnListBlockSpec(),
++      column: ColumnBlockSpec(),
++      publicLink: PublicLinkBlockSpec(),
++      publicUnavailable: PublicUnavailableBlockSpec(),
++    },
++    inlineContentSpecs: {
++      ...defaultInlineContentSpecs,
++      inlineCheckbox: InlineCheckboxSpec,
++    },
++  }), []);
++  const initialContent = useMemo(() => markdownToBlocks(content, true) as any[], [content]);
++  const editor = useCreateBlockNote({
++    schema,
++    initialContent,
++    trailingBlock: false,
++  }, [resetKey]);
++
++  return (
++    <div className="public-page-editor">
++      <BlockNoteViewRaw
++        editor={editor as any}
++        editable={false}
++        theme="light"
++        slashMenu={false}
++        sideMenu={false}
++        formattingToolbar={false}
++        linkToolbar={false}
++      />
++    </div>
++  );
++}
+diff --git a/frontend/src/components/PublicPage/PublicPageSettingsDialog.tsx b/frontend/src/components/PublicPage/PublicPageSettingsDialog.tsx
+new file mode 100644
+index 0000000..dc3b082
+--- /dev/null
++++ b/frontend/src/components/PublicPage/PublicPageSettingsDialog.tsx
+@@ -0,0 +1,443 @@
++import { useEffect, useState } from 'react';
++import { createPortal } from 'react-dom';
++import {
++  Check,
++  Copy,
++  Globe2,
++  KeyRound,
++  Link2,
++  Loader2,
++  Lock,
++  Users,
++  X,
++} from 'lucide-react';
++
++import {
++  type PublicPageSettings,
++  publicationApi,
++} from '../../api/publicPages';
++import ToggleSwitch from '../ToggleSwitch';
++import { showToast } from '../Toast';
++
++interface PublicPageSettingsDialogProps {
++  spaceSlug: string;
++  pageId: string;
++  pageTitle: string;
++  onClose: () => void;
++  onSettingsChange?: (settings: PublicPageSettings) => void;
++}
++
++export default function PublicPageSettingsDialog({
++  spaceSlug,
++  pageId,
++  pageTitle,
++  onClose,
++  onSettingsChange,
++}: PublicPageSettingsDialogProps) {
++  const [settings, setSettings] = useState<PublicPageSettings | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [togglingPublication, setTogglingPublication] = useState(false);
++  const [togglingSubpages, setTogglingSubpages] = useState(false);
++  const [savingPassword, setSavingPassword] = useState(false);
++  const [allowSubpages, setAllowSubpages] = useState(false);
++  const [passwordEditorOpen, setPasswordEditorOpen] = useState(false);
++  const [password, setPassword] = useState('');
++  const [error, setError] = useState('');
++  const [copied, setCopied] = useState(false);
++  const [reloadRequest, setReloadRequest] = useState(0);
++  const busy = togglingPublication || togglingSubpages || savingPassword;
++
++  useEffect(() => {
++    let cancelled = false;
++    setLoading(true);
++    setError('');
++    publicationApi.get(spaceSlug, pageId)
++      .then((nextSettings) => {
++        if (cancelled) return;
++        setSettings(nextSettings);
++        setAllowSubpages(nextSettings.allow_subpages);
++      })
++      .catch(() => {
++        if (!cancelled) setError('公开页面设置加载失败，请稍后重试');
++      })
++      .finally(() => {
++        if (!cancelled) setLoading(false);
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [pageId, reloadRequest, spaceSlug]);
++
++  useEffect(() => {
++    const handleKeyDown = (event: KeyboardEvent) => {
++      if (event.key === 'Escape' && !busy) onClose();
++    };
++    window.addEventListener('keydown', handleKeyDown);
++    return () => window.removeEventListener('keydown', handleKeyDown);
++  }, [busy, onClose]);
++
++  const published = !!settings?.published;
++  const publicURL = settings?.url ? `${window.location.origin}${settings.url}` : '';
++
++  const updateSettingsState = (nextSettings: PublicPageSettings) => {
++    setSettings(nextSettings);
++    setAllowSubpages(nextSettings.allow_subpages);
++    onSettingsChange?.(nextSettings);
++  };
++
++  const handlePublicationToggle = async () => {
++    if (!settings) return;
++    setTogglingPublication(true);
++    setError('');
++    try {
++      if (settings.published) {
++        await publicationApi.unpublish(spaceSlug, pageId);
++        const nextSettings: PublicPageSettings = {
++          published: false,
++          has_password: false,
++          allow_subpages: false,
++        };
++        updateSettingsState(nextSettings);
++        setPasswordEditorOpen(false);
++        setPassword('');
++        showToast('已取消公开发布');
++        return;
++      }
++
++      const nextSettings = await publicationApi.update(spaceSlug, pageId, {
++        allow_subpages: false,
++      });
++      updateSettingsState(nextSettings);
++      showToast('页面已公开发布');
++    } catch {
++      setError(settings.published ? '取消发布失败，请稍后重试' : '发布失败，请稍后重试');
++    } finally {
++      setTogglingPublication(false);
++    }
++  };
++
++  const handleSubpagesToggle = async () => {
++    if (!settings?.published || togglingSubpages) return;
++    const nextValue = !allowSubpages;
++    setTogglingSubpages(true);
++    setError('');
++    try {
++      const nextSettings = await publicationApi.update(spaceSlug, pageId, {
++        allow_subpages: nextValue,
++      });
++      updateSettingsState(nextSettings);
++      showToast(nextValue ? '已允许访问子页面' : '已禁止访问子页面');
++    } catch {
++      setError('子页面访问设置更新失败，请稍后重试');
++    } finally {
++      setTogglingSubpages(false);
++    }
++  };
++
++  const handleSetPassword = async () => {
++    if (!settings?.published || savingPassword) return;
++    const passwordBytes = new TextEncoder().encode(password).length;
++    if (passwordBytes < 4 || passwordBytes > 72) {
++      setError('访问密码需为 4 到 72 字节');
++      return;
++    }
++
++    setSavingPassword(true);
++    setError('');
++    try {
++      const nextSettings = await publicationApi.update(spaceSlug, pageId, { password });
++      updateSettingsState(nextSettings);
++      setPasswordEditorOpen(false);
++      setPassword('');
++      showToast(settings.has_password ? '访问密码已修改' : '访问密码已设置');
++    } catch {
++      setError('访问密码设置失败，请稍后重试');
++    } finally {
++      setSavingPassword(false);
++    }
++  };
++
++  const handlePasswordToggle = () => {
++    if (!settings?.published || busy) return;
++    if (settings.has_password) {
++      void handleRemovePassword();
++      return;
++    }
++    if (passwordEditorOpen) {
++      setPasswordEditorOpen(false);
++      setPassword('');
++      setError('');
++      return;
++    }
++    setPasswordEditorOpen(true);
++    setPassword('');
++    setError('');
++  };
++
++  const handleRemovePassword = async () => {
++    if (!settings?.published || !settings.has_password || savingPassword) return;
++    setSavingPassword(true);
++    setError('');
++    try {
++      const nextSettings = await publicationApi.update(spaceSlug, pageId, {
++        clear_password: true,
++      });
++      updateSettingsState(nextSettings);
++      setPasswordEditorOpen(false);
++      setPassword('');
++      showToast('访问密码已移除');
++    } catch {
++      setError('访问密码移除失败，请稍后重试');
++    } finally {
++      setSavingPassword(false);
++    }
++  };
++
++  const handleCopy = async () => {
++    if (!publicURL) return;
++    try {
++      await navigator.clipboard.writeText(publicURL);
++      setCopied(true);
++      window.setTimeout(() => setCopied(false), 1600);
++      showToast('公开地址已复制');
++    } catch {
++      showToast('复制失败，请手动复制地址');
++    }
++  };
++
++  const dialog = (
++    <div
++      className="fixed inset-0 z-[300] flex items-center justify-center bg-black/25 p-4"
++      onMouseDown={(event) => {
++        if (event.target === event.currentTarget && !busy) onClose();
++      }}
++    >
++      <div
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="public-page-dialog-title"
++        className="w-full max-w-lg overflow-hidden rounded-xl border border-notion-border bg-white shadow-2xl"
++      >
++        <div className="flex items-start justify-between border-b border-notion-border px-5 py-4">
++          <div className="flex min-w-0 items-start gap-3">
++            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
++              <Globe2 className="h-5 w-5" />
++            </div>
++            <div className="min-w-0">
++              <h2 id="public-page-dialog-title" className="text-base font-semibold text-notion-text">
++                公开页面设置
++              </h2>
++              <p className="mt-0.5 truncate text-sm text-notion-textSecondary">{pageTitle}</p>
++            </div>
++          </div>
++          <button
++            type="button"
++            onClick={onClose}
++            disabled={busy}
++            autoFocus
++            className="rounded-md p-1 text-notion-textSecondary transition-colors hover:bg-notion-hover hover:text-notion-text disabled:opacity-40"
++            aria-label="关闭"
++          >
++            <X className="h-4 w-4" />
++          </button>
++        </div>
++
++        <div className="space-y-5 px-5 py-5">
++          {loading ? (
++            <div className="flex items-center justify-center gap-2 py-10 text-sm text-notion-textSecondary">
++              <Loader2 className="h-4 w-4 animate-spin" />
++              正在加载设置
++            </div>
++          ) : (
++            <>
++              <div className="rounded-lg border border-notion-border p-3">
++                <div className="flex items-start gap-3">
++                  <Globe2 className="mt-0.5 h-4 w-4 shrink-0 text-notion-textSecondary" />
++                  <div className="min-w-0 flex-1">
++                    <div className="flex items-center justify-between gap-3">
++                      <div>
++                        <div className="text-sm font-medium text-notion-text">公开发布</div>
++                        <div className="mt-0.5 text-xs text-notion-textSecondary">
++                          {published ? '关闭开关会立即取消发布并使旧地址失效' : '打开开关会立即生成新的公开地址'}
++                        </div>
++                      </div>
++                      <button
++                        type="button"
++                        role="switch"
++                        aria-checked={published}
++                        aria-label={published ? '取消公开发布' : '公开发布'}
++                        disabled={busy || !settings}
++                        onClick={() => void handlePublicationToggle()}
++                        className="shrink-0 disabled:cursor-wait disabled:opacity-60"
++                      >
++                        <ToggleSwitch checked={published} loading={togglingPublication} />
++                      </button>
++                    </div>
++                  </div>
++                </div>
++
++                {published && publicURL && (
++                  <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50/60 p-3">
++                    <div className="mb-2 flex items-center gap-2 text-xs font-medium text-blue-700">
++                      <Link2 className="h-3.5 w-3.5" />
++                      独立公开地址
++                    </div>
++                    <div className="flex items-center gap-2">
++                      <div className="min-w-0 flex-1 truncate rounded-md border border-blue-100 bg-white px-2.5 py-2 font-mono text-xs text-notion-text">
++                        {publicURL}
++                      </div>
++                      <button
++                        type="button"
++                        onClick={() => void handleCopy()}
++                        className="flex shrink-0 items-center gap-1.5 rounded-md border border-blue-200 bg-white px-2.5 py-2 text-xs font-medium text-blue-700 transition-colors hover:bg-blue-50"
++                      >
++                        {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
++                        {copied ? '已复制' : '复制'}
++                      </button>
++                    </div>
++                  </div>
++                )}
++              </div>
++
++              <div className="space-y-3">
++                <div className="flex items-start gap-3 rounded-lg border border-notion-border p-3">
++                  <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-notion-textSecondary" />
++                  <div className="min-w-0 flex-1">
++                    <div className="flex items-center justify-between gap-3">
++                      <div>
++                        <div className="text-sm font-medium text-notion-text">访问密码保护</div>
++                        <div className="mt-0.5 text-xs text-notion-textSecondary">
++                          {!published
++                            ? '发布后可单独设置访问密码'
++                            : settings?.has_password
++                              ? '已启用密码保护，关闭开关会立即移除'
++                              : passwordEditorOpen
++                                ? '设置并保存密码后启用保护'
++                                : '当前未启用密码保护'}
++                        </div>
++                      </div>
++                      <button
++                        type="button"
++                        role="switch"
++                        aria-checked={!!settings?.has_password || passwordEditorOpen}
++                        aria-label="启用访问密码保护"
++                        aria-busy={savingPassword}
++                        disabled={busy || !settings || !published}
++                        onClick={handlePasswordToggle}
++                        className="shrink-0 disabled:cursor-not-allowed disabled:opacity-40"
++                      >
++                        <ToggleSwitch
++                          checked={!!settings?.has_password || passwordEditorOpen}
++                          loading={savingPassword}
++                        />
++                      </button>
++                    </div>
++                    {passwordEditorOpen && published && (
++                      <div className="mt-3 flex items-center gap-2">
++                        <div className="relative min-w-0 flex-1">
++                          <Lock className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-notion-textSecondary" />
++                          <input
++                            type="password"
++                            value={password}
++                            autoComplete="new-password"
++                            maxLength={72}
++                            disabled={busy}
++                            onChange={(event) => {
++                              setPassword(event.target.value);
++                              setError('');
++                            }}
++                            placeholder={settings?.has_password ? '输入新密码以替换' : '至少 4 个字符'}
++                            className="w-full rounded-md border border-notion-border py-2 pl-9 pr-3 text-sm text-notion-text outline-none transition-colors focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:opacity-60"
++                          />
++                        </div>
++                        {settings?.has_password && (
++                          <button
++                            type="button"
++                            disabled={busy}
++                            onClick={() => void handleRemovePassword()}
++                            className="shrink-0 rounded-md px-2 py-2 text-xs text-red-600 transition-colors hover:bg-red-50 disabled:opacity-40"
++                          >
++                            {savingPassword ? '处理中…' : '移除密码'}
++                          </button>
++                        )}
++                        <button
++                          type="button"
++                          disabled={busy || !password}
++                          onClick={() => void handleSetPassword()}
++                          className="flex shrink-0 items-center gap-1.5 rounded-md bg-notion-text px-2.5 py-2 text-xs font-medium text-white transition-colors hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
++                        >
++                          {savingPassword && <Loader2 className="h-3 w-3 animate-spin" />}
++                          保存密码
++                        </button>
++                      </div>
++                    )}
++                  </div>
++                </div>
++
++                <div className="flex items-start gap-3 rounded-lg border border-notion-border p-3">
++                  <Users className="mt-0.5 h-4 w-4 shrink-0 text-notion-textSecondary" />
++                  <div className="min-w-0 flex-1">
++                    <div className="flex items-center justify-between gap-3">
++                      <div>
++                        <div className="text-sm font-medium text-notion-text">允许访问子页面</div>
++                        <div className="mt-0.5 text-xs leading-5 text-notion-textSecondary">
++                          {!published
++                            ? '发布后可调整子页面访问权限'
++                            : allowSubpages
++                              ? '当前页面下的所有后代页面可通过公开地址访问'
++                              : '子页面块会由服务端替换为“此子页面未公开”，不返回页面地址或 ID'}
++                        </div>
++                      </div>
++                      <button
++                        type="button"
++                        role="switch"
++                        aria-checked={allowSubpages}
++                        aria-label="允许访问子页面"
++                        aria-busy={togglingSubpages}
++                        disabled={busy || !settings || !published}
++                        onClick={() => void handleSubpagesToggle()}
++                        className="shrink-0 disabled:opacity-60"
++                      >
++                        <ToggleSwitch checked={allowSubpages} loading={togglingSubpages} />
++                      </button>
++                    </div>
++                  </div>
++                </div>
++              </div>
++
++              {error && (
++                <div className="flex items-center justify-between gap-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
++                  <span>{error}</span>
++                  {!settings && (
++                    <button
++                      type="button"
++                      onClick={() => setReloadRequest((request) => request + 1)}
++                      className="shrink-0 font-medium underline underline-offset-2"
++                    >
++                      重试
++                    </button>
++                  )}
++                </div>
++              )}
++            </>
++          )}
++        </div>
++
++        {!loading && (
++          <div className="flex items-center justify-end gap-2 border-t border-notion-border bg-notion-sidebarBg/50 px-5 py-3">
++            <button
++              type="button"
++              onClick={onClose}
++              disabled={busy}
++              className="rounded-md px-3 py-1.5 text-sm text-notion-textSecondary transition-colors hover:bg-notion-hover disabled:opacity-40"
++            >
++              关闭
++            </button>
++          </div>
++        )}
++      </div>
++    </div>
++  );
++
++  return createPortal(dialog, document.body);
++}
+diff --git a/frontend/src/components/ToggleSwitch.tsx b/frontend/src/components/ToggleSwitch.tsx
+new file mode 100644
+index 0000000..ebc7c2c
+--- /dev/null
++++ b/frontend/src/components/ToggleSwitch.tsx
+@@ -0,0 +1,21 @@
++import { Loader2 } from 'lucide-react';
++
++interface ToggleSwitchProps {
++  checked: boolean;
++  loading?: boolean;
++}
++
++export default function ToggleSwitch({ checked, loading = false }: ToggleSwitchProps) {
++  return (
++    <div
++      className={`w-8 h-4 rounded-full transition-colors relative ${checked ? 'bg-blue-500' : 'bg-gray-300'}`}
++      aria-hidden="true"
++    >
++      {loading ? (
++        <Loader2 className="absolute left-2 top-1 h-2.5 w-2.5 animate-spin text-notion-textSecondary" />
++      ) : (
++        <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${checked ? 'translate-x-4' : 'translate-x-0.5'}`} />
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/pages/PageViewPage.tsx b/frontend/src/pages/PageViewPage.tsx
+index ba48f30..b5ac042 100644
+--- a/frontend/src/pages/PageViewPage.tsx
++++ b/frontend/src/pages/PageViewPage.tsx
+@@ -17,8 +17,11 @@ import { onSyncStatusChange, flushSync } from '../services/syncModule';
+ import { gitApi, GitRepoState } from '../api/git';
+ import { pagesApi } from '../api/pages';
+ import { personalApi } from '../api/personal';
++import { publicationApi, type PublicPageSettings } from '../api/publicPages';
+ import { showToast } from '../components/Toast';
+-import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus } from 'lucide-react';
++import PublicPageSettingsDialog from '../components/PublicPage/PublicPageSettingsDialog';
++import ToggleSwitch from '../components/ToggleSwitch';
++import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus, Globe2 } from 'lucide-react';
+ 
+ // 页面不存在时的提示
+ function PageNotFound() {
+@@ -126,6 +129,17 @@ export default function PageViewPage() {
+   const titleRef = useRef<HTMLHeadingElement>(null);
+   const pageMenuButtonRef = useRef<HTMLButtonElement>(null);
+   const [showPageMenu, setShowPageMenu] = useState(false);
++  const [showPublicPageDialog, setShowPublicPageDialog] = useState(false);
++  const [publicPageSettings, setPublicPageSettings] = useState<PublicPageSettings | null>(null);
++  const [publicPageSettingsLoading, setPublicPageSettingsLoading] = useState(false);
++  const [publicPageSettingsError, setPublicPageSettingsError] = useState(false);
++  const [publicPagePublishing, setPublicPagePublishing] = useState(false);
++  const publicPageContextKey = !isPersonalNote && activeSpaceSlug && pageId
++    ? `${activeSpaceSlug}:${pageId}`
++    : '';
++  const publicPageContextKeyRef = useRef(publicPageContextKey);
++  const publicPageToggleRequestRef = useRef(0);
++  publicPageContextKeyRef.current = publicPageContextKey;
+   const [pageMenuPosition, setPageMenuPosition] = useState<{ top: number; right: number } | null>(null);
+   const [syncStatus, setSyncStatus] = useState<'unsaved' | 'syncing' | 'synced' | null>(null);
+   const [lastSyncDate, setLastSyncDate] = useState<Date | null>(null);
+@@ -133,6 +147,43 @@ export default function PageViewPage() {
+   const [committing, setCommitting] = useState(false);
+   const [, setTick] = useState(0);
+ 
++  useEffect(() => {
++    setShowPublicPageDialog(false);
++    setShowPageMenu(false);
++    setPublicPageSettings(null);
++    setPublicPageSettingsLoading(false);
++    setPublicPageSettingsError(false);
++    publicPageToggleRequestRef.current += 1;
++    setPublicPagePublishing(false);
++  }, [publicPageContextKey]);
++
++  useEffect(() => {
++    if (!showPageMenu || isPersonalNote || !activeSpaceSlug || !pageId) return;
++    let cancelled = false;
++    setPublicPageSettings(null);
++    setPublicPageSettingsLoading(true);
++    setPublicPageSettingsError(false);
++    publicationApi.get(activeSpaceSlug, pageId)
++      .then((nextSettings) => {
++        if (!cancelled) {
++          setPublicPageSettings(nextSettings);
++          setPublicPageSettingsError(false);
++        }
++      })
++      .catch(() => {
++        if (!cancelled) {
++          setPublicPageSettings(null);
++          setPublicPageSettingsError(true);
++        }
++      })
++      .finally(() => {
++        if (!cancelled) setPublicPageSettingsLoading(false);
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [activeSpaceSlug, isPersonalNote, pageId, showPageMenu]);
++
+   // Refresh git state for the current space. Called on page mount, after
+   // successful sync (page content may now be on disk as a dirty file), and
+   // after a commit (file should no longer be in the dirty list).
+@@ -417,6 +468,9 @@ export default function PageViewPage() {
+       return;
+     }
+     syncPageMenuPosition();
++    setPublicPageSettings(null);
++    setPublicPageSettingsLoading(true);
++    setPublicPageSettingsError(false);
+     setShowPageMenu(true);
+   }, [showPageMenu, syncPageMenuPosition]);
+ 
+@@ -547,6 +601,41 @@ export default function PageViewPage() {
+   }
+ 
+   const showCover = !!currentPage.cover_url;
++  const handlePublicPageToggle = async () => {
++    if (!activeSpaceSlug || !publicPageSettings || publicPagePublishing) return;
++    const requestContextKey = publicPageContextKey;
++    const requestId = publicPageToggleRequestRef.current + 1;
++    publicPageToggleRequestRef.current = requestId;
++    setPublicPagePublishing(true);
++    try {
++      if (publicPageSettings.published) {
++        await publicationApi.unpublish(activeSpaceSlug, currentPage.id);
++        if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
++        const nextSettings: PublicPageSettings = {
++          published: false,
++          has_password: false,
++          allow_subpages: false,
++        };
++        setPublicPageSettings(nextSettings);
++        showToast('已取消公开发布');
++      } else {
++        const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
++          allow_subpages: false,
++        });
++        if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
++        setPublicPageSettings(nextSettings);
++        showToast('页面已公开发布');
++      }
++    } catch {
++      if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
++      showToast(publicPageSettings.published ? '取消发布失败，请稍后重试' : '发布失败，请稍后重试');
++    } finally {
++      if (publicPageToggleRequestRef.current === requestId && publicPageContextKeyRef.current === requestContextKey) {
++        setPublicPagePublishing(false);
++      }
++    }
++  };
++
+   const pageMenuPortal = showPageMenu && pageMenuPosition
+     ? createPortal(
+         <>
+@@ -575,9 +664,7 @@ export default function PageViewPage() {
+               }`}
+             >
+               <span>全宽页面</span>
+-              <div className={`w-8 h-4 rounded-full transition-colors relative ${currentPage.full_page ? 'bg-blue-500' : 'bg-gray-300'}`}>
+-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${currentPage.full_page ? 'translate-x-4' : 'translate-x-0.5'}`} />
+-              </div>
++              <ToggleSwitch checked={!!currentPage.full_page} />
+             </button>
+             <button
+               type="button"
+@@ -589,10 +676,51 @@ export default function PageViewPage() {
+               className="w-full flex items-center justify-between px-3 py-2 text-sm text-notion-text hover:bg-notion-hover transition-colors"
+             >
+               <span>锁定页面</span>
+-              <div className={`w-8 h-4 rounded-full transition-colors relative ${currentPage.is_locked ? 'bg-blue-500' : 'bg-gray-300'}`}>
+-                <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white transition-transform ${currentPage.is_locked ? 'translate-x-4' : 'translate-x-0.5'}`} />
+-              </div>
++              <ToggleSwitch checked={!!currentPage.is_locked} />
+             </button>
++            {!isPersonalNote && activeSpaceSlug && (
++              <div className="w-full flex items-center justify-between px-3 py-2 text-sm text-notion-text hover:bg-notion-hover transition-colors">
++                <button
++                  type="button"
++                  onMouseDown={(e) => {
++                    e.stopPropagation();
++                  }}
++                  onClick={() => {
++                    setShowPageMenu(false);
++                    setShowPublicPageDialog(true);
++                  }}
++                  className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left text-sm text-notion-text"
++                >
++                  <Globe2 className="h-4 w-4 shrink-0 text-notion-textSecondary" />
++                  <span>公开发布页面</span>
++                </button>
++                <button
++                  type="button"
++                  role="switch"
++                  aria-checked={!!publicPageSettings?.published}
++                  aria-label={publicPageSettings?.published ? '取消公开发布' : '公开发布'}
++                  aria-busy={publicPageSettingsLoading || publicPagePublishing}
++                  disabled={publicPageSettingsLoading || publicPagePublishing || !publicPageSettings}
++                  title={publicPageSettingsLoading
++                    ? '正在读取公开状态'
++                    : publicPageSettingsError
++                      ? '公开状态读取失败，点击左侧文字重试'
++                      : undefined}
++                  onMouseDown={(e) => {
++                    e.stopPropagation();
++                  }}
++                  onClick={() => {
++                    void handlePublicPageToggle();
++                  }}
++                  className={`relative shrink-0 border-0 bg-transparent p-0 disabled:opacity-60 ${publicPageSettingsLoading || publicPagePublishing ? 'disabled:cursor-wait' : 'disabled:cursor-not-allowed'}`}
++                >
++                  <ToggleSwitch
++                    checked={!!publicPageSettings?.published}
++                    loading={publicPageSettingsLoading || publicPagePublishing}
++                  />
++                </button>
++              </div>
++            )}
+             <div className="my-1 border-t border-notion-border" />
+             <button
+               type="button"
+@@ -626,6 +754,19 @@ export default function PageViewPage() {
+ 
+   return (
+     <div className="flex-1 flex flex-col overflow-hidden bg-notion-bg">
++      {showPublicPageDialog && !isPersonalNote && activeSpaceSlug && (
++        <PublicPageSettingsDialog
++          spaceSlug={activeSpaceSlug}
++          pageId={currentPage.id}
++          pageTitle={currentPage.title}
++          onClose={() => setShowPublicPageDialog(false)}
++          onSettingsChange={(nextSettings) => {
++            if (publicPageContextKeyRef.current === publicPageContextKey) {
++              setPublicPageSettings(nextSettings);
++            }
++          }}
++        />
++      )}
+       {/* Breadcrumb — 固定在顶部，不随内容滚动 */}
+       <Breadcrumb
+         pageTitle={currentPage.title}
+diff --git a/frontend/src/pages/PublicPagePage.tsx b/frontend/src/pages/PublicPagePage.tsx
+new file mode 100644
+index 0000000..717f98e
+--- /dev/null
++++ b/frontend/src/pages/PublicPagePage.tsx
+@@ -0,0 +1,270 @@
++import { FormEvent, useCallback, useEffect, useState } from 'react';
++import { Link, useParams } from 'react-router-dom';
++import {
++  ArrowLeft,
++  FileText,
++  Globe2,
++  Loader2,
++  Lock,
++  RefreshCw,
++} from 'lucide-react';
++
++import {
++  PublicPageApiError,
++  PublicPageInfo,
++  PublicPageView,
++  publicPagesApi,
++} from '../api/publicPages';
++import PublicContentRenderer from '../components/PublicPage/PublicContentRenderer';
++
++function PublicPageShell({ children }: { children: React.ReactNode }) {
++  return (
++    <div className="h-full overflow-y-auto bg-[#f7f7f5] text-[#37352f]">
++      <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur">
++        <div className="mx-auto flex h-12 max-w-5xl items-center gap-2 px-5 text-sm font-medium text-notion-text">
++          <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
++          <span>AKMDLibrary 公开页面</span>
++        </div>
++      </header>
++      <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
++        {children}
++      </main>
++    </div>
++  );
++}
++
++function PublicPageLoading() {
++  return (
++    <PublicPageShell>
++      <div className="flex items-center justify-center gap-2 py-24 text-sm text-notion-textSecondary">
++        <Loader2 className="h-4 w-4 animate-spin" />
++        正在加载公开页面
++      </div>
++    </PublicPageShell>
++  );
++}
++
++function PublicPageMissing() {
++  return (
++    <PublicPageShell>
++      <div className="flex flex-col items-center py-20 text-center">
++        <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-white text-notion-textSecondary shadow-sm">
++          <FileText className="h-5 w-5" />
++        </div>
++        <h1 className="text-xl font-semibold text-notion-text">公开页面不存在</h1>
++        <p className="mt-2 text-sm text-notion-textSecondary">页面未发布、已取消发布，或当前地址不可访问。</p>
++      </div>
++    </PublicPageShell>
++  );
++}
++
++export default function PublicPagePage() {
++  const { accessKey = '', pageId } = useParams<{
++    accessKey: string;
++    pageId?: string;
++  }>();
++  const [info, setInfo] = useState<PublicPageInfo | null>(null);
++  const [page, setPage] = useState<PublicPageView | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [notFound, setNotFound] = useState(false);
++  const [password, setPassword] = useState('');
++  const [unlocking, setUnlocking] = useState(false);
++  const [unlockError, setUnlockError] = useState('');
++
++  useEffect(() => {
++    if (!page?.title) return;
++    const previousTitle = document.title;
++    document.title = `${page.title} - AKMDLibrary`;
++    return () => {
++      document.title = previousTitle;
++    };
++  }, [page?.title]);
++
++  const loadContent = useCallback(async (signal?: AbortSignal) => {
++    const content = await publicPagesApi.getContent(accessKey, pageId);
++    if (signal?.aborted) return;
++    setPage(content);
++    setNotFound(false);
++  }, [accessKey, pageId]);
++
++  useEffect(() => {
++    let cancelled = false;
++    setLoading(true);
++    setNotFound(false);
++    setPage(null);
++    setUnlockError('');
++
++    publicPagesApi.getInfo(accessKey)
++      .then(async (nextInfo) => {
++        if (cancelled) return;
++        setInfo(nextInfo);
++        if (!nextInfo.unlocked) return;
++        try {
++          const content = await publicPagesApi.getContent(accessKey, pageId);
++          if (cancelled) return;
++          setPage(content);
++        } catch (error) {
++          if (cancelled) return;
++          if (error instanceof PublicPageApiError && error.status === 401) {
++            setInfo((current) => current ? { ...current, unlocked: false } : current);
++          } else {
++            setNotFound(true);
++          }
++        }
++      })
++      .catch((error) => {
++        if (cancelled) return;
++        if (error instanceof PublicPageApiError && error.status === 404) {
++          setNotFound(true);
++        } else {
++          setNotFound(true);
++        }
++      })
++      .finally(() => {
++        if (!cancelled) setLoading(false);
++      });
++
++    return () => {
++      cancelled = true;
++    };
++  }, [accessKey, pageId]);
++
++  const handleUnlock = async (event: FormEvent) => {
++    event.preventDefault();
++    if (!password) {
++      setUnlockError('请输入访问密码');
++      return;
++    }
++    setUnlocking(true);
++    setUnlockError('');
++    try {
++      await publicPagesApi.unlock(accessKey, password);
++      setInfo((current) => current ? { ...current, unlocked: true } : current);
++      setPassword('');
++      setLoading(true);
++      await loadContent();
++    } catch (error) {
++      if (error instanceof PublicPageApiError) {
++        if (error.code === 'too_many_attempts') {
++          setUnlockError('尝试次数过多，请稍后再试');
++        } else if (error.code === 'not_found') {
++          setNotFound(true);
++        } else {
++          setUnlockError('密码不正确');
++        }
++      } else {
++        setUnlockError('验证失败，请稍后重试');
++      }
++    } finally {
++      setLoading(false);
++      setUnlocking(false);
++    }
++  };
++
++  if (loading) return <PublicPageLoading />;
++  if (notFound || !info) return <PublicPageMissing />;
++
++  if (!info.unlocked) {
++    return (
++      <PublicPageShell>
++        <div className="mx-auto max-w-md rounded-2xl border border-notion-border bg-white p-7 shadow-sm">
++          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#f1f1ef] text-notion-text">
++            <Lock className="h-5 w-5" />
++          </div>
++          <h1 className="mt-5 text-xl font-semibold text-notion-text">此页面受密码保护</h1>
++          <p className="mt-1.5 text-sm leading-6 text-notion-textSecondary">
++            输入发布者设置的访问密码后继续查看。
++          </p>
++          <form onSubmit={(event) => void handleUnlock(event)} className="mt-6">
++            <label htmlFor="public-page-password" className="text-sm font-medium text-notion-text">
++              访问密码
++            </label>
++            <input
++              id="public-page-password"
++              type="password"
++              value={password}
++              autoFocus
++              autoComplete="current-password"
++              onChange={(event) => {
++                setPassword(event.target.value);
++                setUnlockError('');
++              }}
++              className="mt-2 w-full rounded-lg border border-notion-border px-3 py-2.5 text-sm outline-none transition-colors focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
++            />
++            {unlockError && <div className="mt-2 text-sm text-red-600">{unlockError}</div>}
++            <button
++              type="submit"
++              disabled={unlocking || !password}
++              className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-notion-text px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
++            >
++              {unlocking && <Loader2 className="h-4 w-4 animate-spin" />}
++              验证并查看
++            </button>
++          </form>
++        </div>
++      </PublicPageShell>
++    );
++  }
++
++  if (!page) {
++    return (
++      <PublicPageShell>
++        <div className="flex flex-col items-center py-16 text-center">
++          <p className="text-sm text-notion-textSecondary">页面内容未能加载。</p>
++          <button
++            type="button"
++            onClick={() => {
++              setLoading(true);
++              void loadContent().catch(() => setNotFound(true)).finally(() => setLoading(false));
++            }}
++            className="mt-4 flex items-center gap-2 rounded-md border border-notion-border bg-white px-3 py-2 text-sm text-notion-text hover:bg-notion-hover"
++          >
++            <RefreshCw className="h-4 w-4" />
++            重新加载
++          </button>
++        </div>
++      </PublicPageShell>
++    );
++  }
++
++  const iconIsImage = !!page.icon && (page.icon.startsWith('/') || page.icon.startsWith('http'));
++  return (
++    <PublicPageShell>
++      <article className="overflow-hidden rounded-xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(15,15,15,0.04),0_8px_28px_rgba(15,15,15,0.04)]">
++        {page.cover_url && (
++          <div className="h-44 w-full overflow-hidden bg-[#efefed] sm:h-60">
++            <img src={page.cover_url} alt="" className="h-full w-full object-cover" />
++          </div>
++        )}
++        <div className="px-6 py-8 sm:px-12 sm:py-12">
++          {!page.is_root && (
++            <Link
++              to={`/public/${accessKey}`}
++              className="mb-7 inline-flex items-center gap-1.5 text-sm text-notion-textSecondary no-underline transition-colors hover:text-notion-text"
++            >
++              <ArrowLeft className="h-3.5 w-3.5" />
++              返回公开页面首页
++            </Link>
++          )}
++          <header className="mb-8">
++            {page.icon && (
++              iconIsImage
++                ? <img src={page.icon} alt="" className="mb-4 h-12 w-12 object-contain" />
++                : <div className="mb-3 text-5xl leading-none">{page.icon}</div>
++            )}
++            <h1 className="break-words text-3xl font-bold tracking-[-0.02em] text-notion-text sm:text-4xl">
++              {page.title || '未命名页面'}
++            </h1>
++          </header>
++          <PublicContentRenderer
++            content={page.content}
++            resetKey={`${accessKey}:${pageId || 'root'}:${page.title}`}
++          />
++        </div>
++      </article>
++      <footer className="py-8 text-center text-xs text-notion-textSecondary">
++        此页面由 AKMDLibrary 独立公开分享
++      </footer>
++    </PublicPageShell>
++  );
++}
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index e8d9efc..8c9ee18 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -4298,3 +4298,20 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
+   white-space: nowrap;
+   border: 0;
+ }
++
++/* Standalone public page: the editor is display-only and has no workspace controls. */
++.public-page-editor .bn-editor {
++  padding-inline: 0;
++  background: transparent;
++}
++
++.public-page-editor .column-add-button,
++.public-page-editor .col-layout-resize-handle,
++.public-page-editor .bn-side-menu,
++.public-page-editor .bn-drag-handle {
++  display: none !important;
++}
++
++.public-page-editor [contenteditable="false"] {
++  cursor: default;
++}
+diff --git a/frontend/src/utils/markdown.ts b/frontend/src/utils/markdown.ts
+index 04e94b7..ebeba2f 100644
+--- a/frontend/src/utils/markdown.ts
++++ b/frontend/src/utils/markdown.ts
+@@ -67,7 +67,7 @@ export function needsToggleMarkdownMigration(markdown: string): boolean {
+ /**
+  * Parse markdown and convert to BlockNote blocks
+  */
+-export function markdownToBlocks(markdown: string): PartialBlock[] {
++export function markdownToBlocks(markdown: string, publicMode = false): PartialBlock[] {
+   if (!markdown) {
+     return [{ type: 'paragraph', content: [{ type: 'text', text: '', styles: {} }] }];
+   }
+@@ -129,7 +129,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+ 
+       const innerMarkdown = innerLines.join('\n');
+       if (innerMarkdown.trim()) {
+-        const childBlocks = markdownToBlocks(innerMarkdown);
++        const childBlocks = markdownToBlocks(innerMarkdown, publicMode);
+         for (const block of childBlocks) {
+           parsedBlocks.push({ block, indent: currentIndentLevel + 1 });
+         }
+@@ -176,7 +176,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+           content: parseInlineFormatting(titleText),
+         };
+         if (contentText.trim()) {
+-          block.children = markdownToBlocks(contentText);
++          block.children = markdownToBlocks(contentText, publicMode);
+         }
+         pushBlock(block);
+       } else {
+@@ -189,7 +189,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+           content: parseInlineFormatting(titleText),
+         };
+         if (contentText.trim()) {
+-          block.children = markdownToBlocks(contentText);
++          block.children = markdownToBlocks(contentText, publicMode);
+         }
+         pushBlock(block);
+       }
+@@ -400,7 +400,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+             syncId: attrs.id,
+             quoted: JSON.stringify(quoted),
+           },
+-          children: contentText.trim() ? markdownToBlocks(contentText) : [{ type: 'paragraph' }],
++          children: contentText.trim() ? markdownToBlocks(contentText, publicMode) : [{ type: 'paragraph' }],
+         });
+         continue;
+       }
+@@ -743,6 +743,35 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+       continue;
+     }
+ 
++    // Server-generated public-page directives. User-authored directives are
++    // escaped by the public API before these are emitted.
++    if (publicMode) {
++      const publicLinkAttrs = matchSelfClosingTag(trimmed, 'public-link');
++      if (publicLinkAttrs?.['data-page-id']) {
++        pushBlock({
++          type: 'publicLink',
++          props: {
++            pageId: publicLinkAttrs['data-page-id'],
++            kind: publicLinkAttrs['data-kind'] || 'navigation',
++          },
++        });
++        i++;
++        continue;
++      }
++
++      const publicUnavailableAttrs = matchSelfClosingTag(trimmed, 'public-unavailable');
++      if (publicUnavailableAttrs) {
++        pushBlock({
++          type: 'publicUnavailable',
++          props: {
++            kind: publicUnavailableAttrs['data-kind'] || 'content',
++          },
++        });
++        i++;
++        continue;
++      }
++    }
++
+     // Subpage: <sub-page data-id="uuid"></sub-page> (legacy: <!-- subpage:uuid -->)
+     const subpageId = trimmed.match(/^<sub-page\s+data-id="([a-f0-9]{32})"\s*><\/sub-page>$/)?.[1]
+       || trimmed.match(/^<!--\s*subpage:([a-f0-9]{32})\s*-->$/)?.[1];
+@@ -777,7 +806,7 @@ export function markdownToBlocks(markdown: string): PartialBlock[] {
+       while ((colMatch = columnRegex.exec(innerContent)) !== null) {
+         const ratio = colMatch[1] ? parseInt(colMatch[1]) : 50;
+         const colContent = colMatch[2].trim();
+-        const colBlocks = colContent ? markdownToBlocks(colContent) : [{ type: 'paragraph' }];
++        const colBlocks = colContent ? markdownToBlocks(colContent, publicMode) : [{ type: 'paragraph' }];
+         columnChildren.push({
+           type: 'column',
+           props: { widthRatio: ratio },
+@@ -1353,6 +1382,15 @@ function serializeRegularBlock(block: any, listDepth = 0): string {
+       }
+       return '';
+ 
++    case 'publicLink':
++      if (block.props?.pageId) {
++        return `<public-link data-kind="${escapeHtmlAttribute(block.props.kind || 'navigation')}" data-page-id="${escapeHtmlAttribute(block.props.pageId)}"></public-link>`;
++      }
++      return '';
++
++    case 'publicUnavailable':
++      return `<public-unavailable data-kind="${escapeHtmlAttribute(block.props?.kind || 'content')}"></public-unavailable>`;
++
+     case 'subpage':
+       if (block.props?.pageId) {
+         return `<sub-page data-id="${block.props.pageId}"></sub-page>`;

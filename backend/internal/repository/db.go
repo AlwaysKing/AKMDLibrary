@@ -10,7 +10,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 type DB struct {
 	*sql.DB
@@ -149,6 +149,21 @@ func (db *DB) migrate() error {
 			fetched_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			expires_at DATETIME NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS public_pages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			access_key TEXT NOT NULL UNIQUE,
+			space_id INTEGER NOT NULL,
+			page_id TEXT NOT NULL,
+			password_hash TEXT NOT NULL DEFAULT '',
+			allow_subpages BOOLEAN NOT NULL DEFAULT 0,
+			auth_version INTEGER NOT NULL DEFAULT 1,
+			created_by INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE,
+			UNIQUE(space_id, page_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_public_pages_space_page ON public_pages(space_id, page_id)`,
 		`CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY,
 			applied_at DATETIME DEFAULT CURRENT_TIMESTAMP

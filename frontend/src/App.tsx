@@ -14,6 +14,7 @@ import DatabasesPage from './pages/DatabasesPage';
 import DatabaseDetailPage from './pages/DatabaseDetailPage';
 import DatabaseRowPage from './pages/DatabaseRowPage';
 import EmbedDatabaseRowPage from './pages/EmbedDatabaseRowPage';
+import PublicPagePage from './pages/PublicPagePage';
 import PersonalHomePage from './pages/PersonalHomePage';
 import PersonalDocsPage from './pages/PersonalDocsPage';
 import PersonalTodosPage from './pages/PersonalTodosPage';
@@ -126,6 +127,8 @@ function App() {
               path="/login"
               element={!isAuthenticated ? <LoginPage /> : <HomeRedirect />}
             />
+            <Route path="/public/:accessKey" element={<PublicPagePage />} />
+            <Route path="/public/:accessKey/:pageId" element={<PublicPagePage />} />
             <Route
               path="/s/:spaceSlug"
               element={

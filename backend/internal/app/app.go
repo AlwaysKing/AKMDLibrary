@@ -103,6 +103,7 @@ func New(cfg Config) (*App, error) {
 	bookmarkRepo := repository.NewBookmarkRepository(db.DB)
 	toggleStateRepo := repository.NewToggleStateRepository(db)
 	sessionRepo := repository.NewSessionRepository(db)
+	publicPageRepo := repository.NewPublicPageRepository(db.DB)
 
 	// Initialize services
 	authService := service.NewAuthService(userRepo, sessionRepo, cfg.JWTSecret)
@@ -146,6 +147,12 @@ func New(cfg Config) (*App, error) {
 	databaseService.SetToggleStateRepository(toggleStateRepo)
 	pageService.SetDatabaseTrashRestorer(databaseService.RestoreTrashedRow)
 	assetService := service.NewAssetService(pageService, databaseService)
+	publicPageService := service.NewPublicPageService(
+		publicPageRepo,
+		spaceRepo,
+		pageService,
+		cfg.JWTSecret,
+	)
 	personalService := service.NewPersonalService(userRepo, spaceRepo, memberRepo, pageService, databaseService, docsDir)
 
 	// Sync spaces from filesystem on startup
@@ -177,6 +184,7 @@ func New(cfg Config) (*App, error) {
 	syncedBlockHandler := handler.NewSyncedBlockHandler(pageService, spaceService)
 	databaseHandler := handler.NewDatabaseHandler(databaseService, spaceService)
 	toggleStateHandler := handler.NewToggleStateHandler(toggleStateService, pageService, databaseService, spaceService)
+	publicPageHandler := handler.NewPublicPageHandler(publicPageService, assetService)
 
 	// Initialize middleware
 	authMiddleware := middleware.NewAuthMiddleware(authService, spaceService)
@@ -216,6 +224,11 @@ func New(cfg Config) (*App, error) {
 	r.Post("/api/auth/refresh", authHandler.Refresh)
 	r.Post("/api/auth/logout", authHandler.Logout)
 	r.Get("/api/site-settings", siteSettingHandler.Get)
+	r.Get("/api/public-pages/{accessKey}", publicPageHandler.Info)
+	r.Post("/api/public-pages/{accessKey}/unlock", publicPageHandler.Unlock)
+	r.Get("/api/public-pages/{accessKey}/content", publicPageHandler.Content)
+	r.Get("/api/public-pages/{accessKey}/pages/{pageID}/content", publicPageHandler.SubpageContent)
+	r.Get("/api/public-pages/{accessKey}/pages/{pageID}/assets/*", publicPageHandler.ServeAsset)
 	// Claude WebSocket（独立鉴权——浏览器 WS 不能用 Authorization header）
 	r.Get("/api/spaces/{slug}/claude/ws", claudeHandler.ChatWS)
 	// Claude 附件上传（multipart，5MB 上限，鉴权同 WS：query param ?token=）
@@ -270,6 +283,10 @@ func New(cfg Config) (*App, error) {
 		r.Get("/api/spaces/{slug}/pages/starred", pageHandler.ListStarred)
 		r.Get("/api/spaces/{slug}/pages/recent", pageHandler.ListRecent)
 		r.Get("/api/spaces/{slug}/pages/{id}", pageHandler.GetByID)
+		r.With(authMiddleware.RequireSpaceReadAccess).Get(
+			"/api/spaces/{slug}/pages/{id}/publication",
+			publicPageHandler.GetSettings,
+		)
 		r.Get("/api/spaces/{slug}/pages/{id}/toggle-states", toggleStateHandler.List)
 		r.Put("/api/spaces/{slug}/pages/{id}/toggle-states/{blockId}", toggleStateHandler.Update)
 		r.Delete("/api/spaces/{slug}/pages/{id}/recent", pageHandler.ClearRecent)
@@ -283,6 +300,8 @@ func New(cfg Config) (*App, error) {
 			r.Post("/api/spaces/{slug}/pages/{id}/restore", pageHandler.RestoreByPageID)
 			r.Put("/api/spaces/{slug}/pages/{id}/move", pageHandler.Move)
 			r.Delete("/api/spaces/{slug}/pages/{id}", pageHandler.Delete)
+			r.Put("/api/spaces/{slug}/pages/{id}/publication", publicPageHandler.Publish)
+			r.Delete("/api/spaces/{slug}/pages/{id}/publication", publicPageHandler.Unpublish)
 		})
 
 		// Synced blocks

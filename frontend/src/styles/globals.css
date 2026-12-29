@@ -4298,3 +4298,20 @@ body.side-menu-visible [data-floating-ui-focusable]:has(> .bn-side-menu[data-blo
   white-space: nowrap;
   border: 0;
 }
+
+/* Standalone public page: the editor is display-only and has no workspace controls. */
+.public-page-editor .bn-editor {
+  padding-inline: 0;
+  background: transparent;
+}
+
+.public-page-editor .column-add-button,
+.public-page-editor .col-layout-resize-handle,
+.public-page-editor .bn-side-menu,
+.public-page-editor .bn-drag-handle {
+  display: none !important;
+}
+
+.public-page-editor [contenteditable="false"] {
+  cursor: default;
+}
