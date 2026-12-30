@@ -21,6 +21,7 @@ import { publicationApi, type PublicPageSettings } from '../api/publicPages';
 import { showToast } from '../components/Toast';
 import PublicPageSettingsDialog from '../components/PublicPage/PublicPageSettingsDialog';
 import ToggleSwitch from '../components/ToggleSwitch';
+import PublishedPageIcon from '../components/PublishedPageIcon';
 import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus, Globe2 } from 'lucide-react';
 
 // 页面不存在时的提示
@@ -601,6 +602,9 @@ export default function PageViewPage() {
   }
 
   const showCover = !!currentPage.cover_url;
+  const isCurrentPagePublished = publicPageSettings
+    ? publicPageSettings.published
+    : !!currentPage.is_published;
   const handlePublicPageToggle = async () => {
     if (!activeSpaceSlug || !publicPageSettings || publicPagePublishing) return;
     const requestContextKey = publicPageContextKey;
@@ -617,6 +621,7 @@ export default function PageViewPage() {
           allow_subpages: false,
         };
         setPublicPageSettings(nextSettings);
+        void refreshPageTree();
         showToast('已取消公开发布');
       } else {
         const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
@@ -624,6 +629,7 @@ export default function PageViewPage() {
         });
         if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
         setPublicPageSettings(nextSettings);
+        void refreshPageTree();
         showToast('页面已公开发布');
       }
     } catch {
@@ -763,6 +769,7 @@ export default function PageViewPage() {
           onSettingsChange={(nextSettings) => {
             if (publicPageContextKeyRef.current === publicPageContextKey) {
               setPublicPageSettings(nextSettings);
+              void refreshPageTree();
             }
           }}
         />
@@ -770,6 +777,7 @@ export default function PageViewPage() {
       {/* Breadcrumb — 固定在顶部，不随内容滚动 */}
       <Breadcrumb
         pageTitle={currentPage.title}
+        pagePublished={isCurrentPagePublished}
         spaceSlug={breadcrumbSpaceSlug}
         rootLabel={isPersonalNote ? '个人空间' : undefined}
         trail={personalTrail.length > 0 ? personalTrail : undefined}
@@ -905,6 +913,11 @@ export default function PageViewPage() {
             data-placeholder="未命名页面"
           >
             {currentPage.title || '未命名页面'}
+            {isCurrentPagePublished && (
+              <span contentEditable={false}>
+                <PublishedPageIcon className="ml-2 inline-flex align-middle" />
+              </span>
+            )}
           </h1>
 
           {/* Editor */}

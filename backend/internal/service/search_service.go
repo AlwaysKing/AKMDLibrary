@@ -18,8 +18,8 @@ import (
 type SearchMode string
 
 const (
-	SearchModeTitle      SearchMode = "title" // filename only
-	SearchModeTitleBody  SearchMode = "all"   // filename + body
+	SearchModeTitle     SearchMode = "title" // filename only
+	SearchModeTitleBody SearchMode = "all"   // filename + body
 )
 
 // SearchHit is one streamed match. PageID is read from frontmatter so the
@@ -27,10 +27,11 @@ const (
 // has no UUID assigned yet — frontend should still show the result but may
 // not be able to jump directly.
 type SearchHit struct {
-	PageID    string `json:"page_id"`
-	Path      string `json:"path"`      // repo-root relative, e.g. "subdir/file.md"
-	Title     string `json:"title"`     // basename without .md
-	MatchType string `json:"match_type"` // "filename" | "content"
+	PageID      string `json:"page_id"`
+	Path        string `json:"path"`       // repo-root relative, e.g. "subdir/file.md"
+	Title       string `json:"title"`      // basename without .md
+	MatchType   string `json:"match_type"` // "filename" | "content"
+	IsPublished bool   `json:"is_published,omitempty"`
 }
 
 // SearchService walks a space's docs directory looking for files that match a

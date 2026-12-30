@@ -4,16 +4,19 @@ import { useSpaceStore } from '../../stores/spaceStore';
 import { pagesApi, Page } from '../../api/pages';
 import { Space } from '../../api/spaces';
 import { useState, useRef, useEffect, Fragment } from 'react';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 export interface BreadcrumbTrailItem {
   label: string;
   onClick?: () => void;
+  isPublished?: boolean;
   /** 同级页面：悬停时展开下拉，用于在平级页面之间跳转 */
   siblings?: Array<{ label: string; onClick?: () => void; icon?: React.ReactNode; active?: boolean }>;
 }
 
 interface BreadcrumbProps {
   pageTitle?: string;
+  pagePublished?: boolean;
   spaceSlug: string;
   rootLabel?: string;
   actions?: React.ReactNode;
@@ -88,8 +91,9 @@ function CascadingPageItem({ page, spaceSlug, onClose }: { page: Page; spaceSlug
             <FileText className="w-[18px] h-[18px] text-[#91918e]" strokeWidth={1.7} />
           )}
         </span>
-        <span className={`text-sm font-medium truncate flex-1 ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}>
-          {page.title || '未命名页面'}
+        <span className={`flex min-w-0 flex-1 items-center gap-1 text-sm font-medium ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}>
+          <span className="truncate">{page.title || '未命名页面'}</span>
+          {page.is_published && <PublishedPageIcon />}
         </span>
         {hasChildren && (
           <ChevronRight className={`w-3 h-3 text-[#ada9a3] ml-1 flex-shrink-0 transition-transform duration-150 ${flipLeft ? 'rotate-180' : ''}`} />
@@ -139,6 +143,7 @@ function BreadcrumbPageItem({ page, siblings, spaceSlug, isLast, isOpen, onMouse
         </span>
         {!page.icon && <FileText className="w-3.5 h-3.5 text-[#91918e] flex-shrink-0" strokeWidth={1.7} />}
         <span className="truncate">{page.title || '未命名页面'}</span>
+        {page.is_published && <PublishedPageIcon />}
       </span>
       {isOpen && siblings.length > 0 && (
         <div className="absolute left-0 top-full mt-1 w-[240px] bg-white border border-notion-border rounded-lg shadow-lg z-50 py-1.5 px-1.5">
@@ -157,10 +162,11 @@ function BreadcrumbPageItem({ page, siblings, spaceSlug, isLast, isOpen, onMouse
                   <FileText className="w-[18px] h-[18px] text-[#91918e]" strokeWidth={1.7} />
                 )}
               </span>
-              <span className={`text-sm font-medium truncate flex-1 ${
+              <span className={`flex min-w-0 flex-1 items-center gap-1 text-sm font-medium ${
                 location.pathname.includes(`/p/${sibling.id}`) ? 'text-notion-text' : 'text-notion-sidebarText'
               }`}>
-                {sibling.title || '未命名页面'}
+                <span className="truncate">{sibling.title || '未命名页面'}</span>
+                {sibling.is_published && <PublishedPageIcon />}
               </span>
             </div>
           ))}
@@ -261,7 +267,7 @@ function findPagePath(pages: Page[], targetId: string, path: Page[] = []): Page[
 
 type ActiveItem = 'space' | number | string | null;
 
-export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, leading, trail }: BreadcrumbProps) {
+export default function Breadcrumb({ pageTitle, pagePublished = false, spaceSlug, rootLabel, actions, leading, trail }: BreadcrumbProps) {
   const navigate = useNavigate();
   const { currentSpace, pageTree, spaces } = useSpaceStore();
   const { sidebarCollapsed, toggleSidebar } = useOutletContext<{ sidebarCollapsed: boolean; toggleSidebar: () => void }>();
@@ -428,13 +434,17 @@ export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, l
               {item.onClick ? (
                 <button
                   type="button"
-                  className={`max-w-[200px] truncate rounded px-1.5 py-0.5 text-notion-text transition-colors hover:bg-notion-hover ${isOpen ? 'bg-notion-hover' : ''}`}
+                  className={`flex max-w-[200px] items-center gap-1 rounded px-1.5 py-0.5 text-notion-text transition-colors hover:bg-notion-hover ${isOpen ? 'bg-notion-hover' : ''}`}
                   onClick={item.onClick}
                 >
-                  {item.label}
+                  <span className="truncate">{item.label}</span>
+                  {item.isPublished && <PublishedPageIcon />}
                 </button>
               ) : (
-                <span className="max-w-[200px] truncate px-1.5 py-0.5 text-notion-text">{item.label}</span>
+                <span className="flex max-w-[200px] items-center gap-1 truncate px-1.5 py-0.5 text-notion-text">
+                  <span className="truncate">{item.label}</span>
+                  {item.isPublished && <PublishedPageIcon />}
+                </span>
               )}
               {hasSiblings && isOpen && (
                 <div className="absolute left-0 top-full mt-1 w-[240px] rounded-lg border border-notion-border bg-white py-1.5 px-1.5 shadow-lg z-50">
@@ -481,7 +491,10 @@ export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, l
       {!pagePath && pageTitle && (
         <>
           <ChevronRight className="w-4 h-4 flex-shrink-0" />
-          <span className="text-notion-text px-1.5 py-0.5">{pageTitle}</span>
+          <span className="flex max-w-[200px] items-center gap-1 px-1.5 py-0.5 text-notion-text">
+            <span className="truncate">{pageTitle}</span>
+            {pagePublished && <PublishedPageIcon />}
+          </span>
         </>
       )}
       </div>

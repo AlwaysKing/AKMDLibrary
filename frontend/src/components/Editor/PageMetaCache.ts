@@ -8,6 +8,7 @@ import { Page, pagesApi } from '../../api/pages';
 export interface PageMeta {
   icon: string | null;
   title: string;
+  isPublished: boolean;
 }
 
 class PageMetaCache {
@@ -21,6 +22,7 @@ class PageMetaCache {
         this.cache.set(page.id, {
           icon: page.icon || null,
           title: page.title || '未命名',
+          isPublished: !!page.is_published,
         });
         if (page.children) walk(page.children);
       }
@@ -44,7 +46,11 @@ class PageMetaCache {
 
     const promise = pagesApi.get(spaceSlug, pageId)
       .then(page => {
-        const meta: PageMeta = { icon: page.icon || null, title: page.title || '未命名' };
+        const meta: PageMeta = {
+          icon: page.icon || null,
+          title: page.title || '未命名',
+          isPublished: !!page.is_published,
+        };
         this.cache.set(pageId, meta);
         this.pending.delete(pageId);
         return meta;

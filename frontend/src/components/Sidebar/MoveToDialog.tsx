@@ -1,6 +1,7 @@
 import { useState, useRef, useMemo, useCallback } from 'react';
 import { FileText, ChevronRight, Search } from 'lucide-react';
 import { Page } from '../../api/pages';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 interface MoveToDialogProps {
   pageId: string;
@@ -90,8 +91,9 @@ function MoveToTreeItem({
           <span className="flex items-center justify-center flex-shrink-0 mr-1.5" style={{ width: '18px', height: '18px' }}>
             {renderIcon(page.icon)}
           </span>
-          <span className="text-sm text-notion-sidebarText truncate">
-            {page.title || '未命名页面'}
+          <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-notion-sidebarText">
+            <span className="truncate">{page.title || '未命名页面'}</span>
+            {page.is_published && <PublishedPageIcon />}
           </span>
         </div>
       </div>
@@ -221,7 +223,10 @@ export default function MoveToDialog({ pageId, pageTree, onClose, onMove, positi
                   <span className="flex items-center justify-center flex-shrink-0 mr-2" style={{ width: '18px', height: '18px' }}>
                     {renderIcon(page.icon)}
                   </span>
-                  <span className="text-sm text-notion-sidebarText truncate">{page.title || '未命名页面'}</span>
+                  <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-notion-sidebarText">
+                    <span className="truncate">{page.title || '未命名页面'}</span>
+                    {page.is_published && <PublishedPageIcon />}
+                  </span>
                 </div>
               ))
             )

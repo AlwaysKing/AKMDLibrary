@@ -5,6 +5,7 @@ import { FileText } from 'lucide-react';
 import { useSpaceStore } from '../../stores/spaceStore';
 import { pagesApi, Page } from '../../api/pages';
 import { getEditorPageContext } from './EditorPageContext';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 function findPageInTree(tree: Page[], pageId: string): Page | null {
   for (const page of tree) {
@@ -108,6 +109,7 @@ function PageReferenceComponent({ block, editor }: any) {
           )}
         </span>
         <span className="text-sm font-medium text-notion-text">{page.title || '未命名页面'}</span>
+        {page.is_published && <PublishedPageIcon />}
       </div>
     </div>
   );

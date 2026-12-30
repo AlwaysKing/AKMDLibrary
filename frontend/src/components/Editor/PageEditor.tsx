@@ -713,6 +713,33 @@ function createDefaultInternalPageIcon() {
   return svg;
 }
 
+function createPublishedPageIcon() {
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const wrapper = document.createElement('span');
+  wrapper.className = 'mention-badge-public-icon';
+  wrapper.setAttribute('title', '已公开发布');
+  wrapper.setAttribute('aria-label', '已公开发布');
+
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+
+  for (const d of [
+    'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20',
+    'M2 12h20',
+  ]) {
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  wrapper.appendChild(svg);
+  return wrapper;
+}
+
 // Override zh dictionary: reorganize groups + rename toggle headings
 const customZh = {
   ...zh,
@@ -2551,6 +2578,7 @@ function buildInternalLinkDecorations(doc: any, spaceSlug: string, _editorView?:
         titleEl.className = 'mention-badge-title';
         titleEl.textContent = meta.title;
         badge.appendChild(titleEl);
+        if (meta.is_published) badge.appendChild(createPublishedPageIcon());
       } else {
         // No meta yet: show URL, fetch in background
         const iconWrap = document.createElement('span');
@@ -2626,6 +2654,7 @@ function buildInternalLinkDecorations(doc: any, spaceSlug: string, _editorView?:
 
     badge.appendChild(icon);
     badge.appendChild(title);
+    if (meta?.isPublished) badge.appendChild(createPublishedPageIcon());
     badge.appendChild(arrow);
 
     // Click handler for navigation

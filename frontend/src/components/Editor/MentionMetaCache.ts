@@ -10,6 +10,7 @@ export interface LinkMeta {
   image_url: string;
   is_internal?: boolean;
   page_id?: string;
+  is_published?: boolean;
 }
 
 const META_FAILURE_COOLDOWN_MS = 30000;
@@ -64,6 +65,7 @@ class MentionMetaCacheClass {
             image_url: '',
             is_internal: true,
             page_id: page.id,
+            is_published: !!page.is_published,
           };
           this.cache.set(relativePath, result);
           this.failed.delete(relativePath);

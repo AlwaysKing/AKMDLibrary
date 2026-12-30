@@ -16,6 +16,7 @@ import {
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import SortablePageTreeItem from './SortablePageTreeItem';
 import { useSpaceStore } from '../../stores/spaceStore';
+import PublishedPageIcon from '../PublishedPageIcon';
 import { usePreferenceStore } from '../../stores/preferenceStore';
 import { usePageStore } from '../../stores/pageStore';
 import { Page } from '../../api/pages';
@@ -218,8 +219,9 @@ function DragGhost({ page, level, expandedPageIds }: { page: Page; level: number
           )}
         </div>
         {/* Title */}
-        <span className="text-sm font-medium truncate text-notion-sidebarText">
-          {page.title || '未命名页面'}
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-notion-sidebarText">
+          <span className="truncate">{page.title || '未命名页面'}</span>
+          {page.is_published && <PublishedPageIcon />}
         </span>
       </div>
       {/* Recursively render expanded children */}

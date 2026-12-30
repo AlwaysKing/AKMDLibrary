@@ -14,19 +14,21 @@ import (
 // per line). Each line is flushed immediately so the frontend can render
 // matches progressively as the walker finds them.
 type SearchHandler struct {
-	searchService *service.SearchService
-	spaceService  *service.SpaceService
+	searchService     *service.SearchService
+	spaceService      *service.SpaceService
+	publicPageService *service.PublicPageService
 }
 
-func NewSearchHandler(searchService *service.SearchService, spaceService *service.SpaceService) *SearchHandler {
-	return &SearchHandler{searchService: searchService, spaceService: spaceService}
+func NewSearchHandler(searchService *service.SearchService, spaceService *service.SpaceService, publicPageService *service.PublicPageService) *SearchHandler {
+	return &SearchHandler{searchService: searchService, spaceService: spaceService, publicPageService: publicPageService}
 }
 
 // Stream handles GET /api/spaces/{slug}/search/stream?q=&subtree=&mode=title|all
 //
 // Response:
-//   Content-Type: application/x-ndjson
-//   Transfer-Encoding: chunked
+//
+//	Content-Type: application/x-ndjson
+//	Transfer-Encoding: chunked
 //
 // Body: one SearchHit JSON object per line. Client splits on "\n" and parses.
 // The request's context (cancelled when client closes the connection) is
@@ -50,6 +52,11 @@ func (h *SearchHandler) Stream(w http.ResponseWriter, r *http.Request) {
 	spacePath, ok := h.spaceService.SpacePath(slug)
 	if !ok {
 		http.Error(w, "Space path not resolvable", http.StatusNotFound)
+		return
+	}
+	publishedPageIDs, err := h.publicPageService.PublishedPageIDs(slug)
+	if err != nil {
+		http.Error(w, "Failed to load public page state", http.StatusInternalServerError)
 		return
 	}
 
@@ -83,6 +90,7 @@ func (h *SearchHandler) Stream(w http.ResponseWriter, r *http.Request) {
 
 	go func() {
 		emitErr <- h.searchService.StreamSearch(r.Context(), spacePath, subtree, q, mode, func(hit service.SearchHit) error {
+			hit.IsPublished = publishedPageIDs[hit.PageID]
 			if err := encoder.Encode(hit); err != nil {
 				return err
 			}

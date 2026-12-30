@@ -2894,6 +2894,19 @@ a.is-internal-link {
   text-decoration-color: rgba(55, 53, 47, 0.25);
   text-underline-offset: 10%;
 }
+.mention-badge-public-icon {
+  display: inline-flex;
+  width: 1.1em;
+  height: 1.1em;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #3b82f6;
+}
+.mention-badge-public-icon svg {
+  width: 100%;
+  height: 100%;
+}
 .mention-badge-loading {
   opacity: 0.5;
 }

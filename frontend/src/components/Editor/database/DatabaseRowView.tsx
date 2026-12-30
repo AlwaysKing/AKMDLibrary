@@ -68,6 +68,7 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
   const [gitState, setGitState] = useState<GitRepoState | null>(null);
   const [committing, setCommitting] = useState(false);
   const [parentPageTitle, setParentPageTitle] = useState('');
+  const [parentPagePublished, setParentPagePublished] = useState(false);
   const [searchParams] = useSearchParams();
   const fromPageId = searchParams.get('from');
   const orderParam = searchParams.get('order');
@@ -117,16 +118,29 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
 
   // 面包屑中间层：来源页面（空间 / 页面 / subpage）
   useEffect(() => {
-    if (!fromPageId) { setParentPageTitle(''); return; }
+    if (!fromPageId) {
+      setParentPageTitle('');
+      setParentPagePublished(false);
+      return;
+    }
     const current = usePageStore.getState().currentPage;
     if (current?.id === fromPageId) {
       setParentPageTitle(current.title || '未命名页面');
+      setParentPagePublished(!!current.is_published);
       return;
     }
     let alive = true;
     pagesApi.get(spaceSlug, fromPageId)
-      .then((page) => { if (alive) setParentPageTitle(page.title || '未命名页面'); })
-      .catch(() => { if (alive) setParentPageTitle(''); });
+      .then((page) => {
+        if (!alive) return;
+        setParentPageTitle(page.title || '未命名页面');
+        setParentPagePublished(!!page.is_published);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setParentPageTitle('');
+        setParentPagePublished(false);
+      });
     return () => { alive = false; };
   }, [fromPageId, spaceSlug]);
 
@@ -482,7 +496,7 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
         <Breadcrumb
           pageTitle={titleValue || '未命名'}
           spaceSlug={spaceSlug}
-          trail={parentPageTitle ? [{ label: parentPageTitle, onClick: onBack }] : undefined}
+          trail={parentPageTitle ? [{ label: parentPageTitle, onClick: onBack, isPublished: parentPagePublished }] : undefined}
           leading={(
             <button type="button" className="akdb-row-view-tool-btn" aria-label="返回数据库" title="返回数据库" onClick={onBack}>
               <ArrowLeft size={16} strokeWidth={2} />

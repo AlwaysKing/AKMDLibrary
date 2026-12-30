@@ -13,6 +13,7 @@ export interface Page {
   cover_offset?: number;
   sort_order: number;
   is_starred?: boolean;
+  is_published?: boolean;
   last_accessed_at?: string;
   created_at: string;
   updated_at: string;

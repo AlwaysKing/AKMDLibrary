@@ -6,6 +6,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { mentionMetaCache, LinkMeta } from './MentionMetaCache';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 function isImageIcon(icon: string): boolean {
   return icon.startsWith('/') || icon.startsWith('http');
@@ -214,6 +215,7 @@ const LinkPreviewCard: React.FC = () => {
           <span className="link-preview-title">
             {meta?.title || url}
           </span>
+          {meta?.is_published && <PublishedPageIcon />}
         </div>
         <button
           className="link-preview-more-btn"

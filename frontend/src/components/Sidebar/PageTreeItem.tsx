@@ -9,6 +9,7 @@ import MoveToDialog from './MoveToDialog';
 import PageIcon from '../Editor/PageIcon';
 import { showToast } from '../Toast';
 import { usePersonalStore } from '../../stores/personalStore';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 interface PageTreeItemProps {
   page: Page;
@@ -322,10 +323,15 @@ export default function PageTreeItem({ page, level, expandedPageIds, onToggleExp
         </button>
 
         {/* Title */}
-        <span
-          className={`text-sm font-medium truncate flex-1 cursor-pointer ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}
-        >
-          {page.title || '未命名页面'}
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span
+            className={`min-w-0 truncate text-sm font-medium cursor-pointer ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}
+          >
+            {page.title || '未命名页面'}
+          </span>
+          {page.is_published && (
+            <PublishedPageIcon />
+          )}
         </span>
 
         {/* More menu button */}

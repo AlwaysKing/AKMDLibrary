@@ -104,6 +104,45 @@ func (s *PublicPageService) GetSettings(spaceSlug, pageID string) (*model.Public
 	return publicPageSettings(publicPage), nil
 }
 
+func (s *PublicPageService) EnrichPageTree(spaceSlug string, tree []*model.PageNode) error {
+	publishedPageIDs, err := s.PublishedPageIDs(spaceSlug)
+	if err != nil {
+		return err
+	}
+	var markPublished func(nodes []*model.PageNode)
+	markPublished = func(nodes []*model.PageNode) {
+		for _, node := range nodes {
+			node.IsPublished = publishedPageIDs[node.ID]
+			if len(node.Children) > 0 {
+				markPublished(node.Children)
+			}
+		}
+	}
+	markPublished(tree)
+	return nil
+}
+
+func (s *PublicPageService) EnrichPages(spaceSlug string, pages []*model.Page) error {
+	publishedPageIDs, err := s.PublishedPageIDs(spaceSlug)
+	if err != nil {
+		return err
+	}
+	for _, page := range pages {
+		if page != nil {
+			page.IsPublished = publishedPageIDs[page.ID]
+		}
+	}
+	return nil
+}
+
+func (s *PublicPageService) PublishedPageIDs(spaceSlug string) (map[string]bool, error) {
+	space, err := s.spaceRepo.GetBySlug(spaceSlug)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListPublishedPageIDs(space.ID)
+}
+
 func (s *PublicPageService) Publish(
 	spaceSlug, pageID string,
 	req *model.UpdatePublicPageRequest,

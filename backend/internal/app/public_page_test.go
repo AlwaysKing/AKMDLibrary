@@ -38,6 +38,40 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
 	if !settings.Published || settings.AccessKey == "" || !settings.HasPassword {
 		t.Fatalf("unexpected publication settings: %#v", settings)
 	}
+	assertTreePublished := func(want bool) {
+		t.Helper()
+		status, body := doAuthorizationTestRequest(
+			t,
+			application,
+			http.MethodGet,
+			"/api/spaces/"+space.Slug+"/pages",
+			token,
+			nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("page tree status = %d, body = %s", status, body)
+		}
+		var tree []*model.PageNode
+		if err := json.Unmarshal(body, &tree); err != nil {
+			t.Fatal(err)
+		}
+		var find func([]*model.PageNode) bool
+		find = func(nodes []*model.PageNode) bool {
+			for _, node := range nodes {
+				if node.ID == page.ID {
+					return node.IsPublished
+				}
+				if find(node.Children) {
+					return true
+				}
+			}
+			return false
+		}
+		if got := find(tree); got != want {
+			t.Fatalf("page tree published = %t, want %t", got, want)
+		}
+	}
+	assertTreePublished(true)
 
 	infoStatus, infoBody := doAuthorizationTestRequest(
 		t,
@@ -137,6 +171,7 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
 	if missingStatus != http.StatusNotFound {
 		t.Fatalf("unpublished info status = %d, want %d", missingStatus, http.StatusNotFound)
 	}
+	assertTreePublished(false)
 	missingPageStatus, _ := doAuthorizationTestRequest(
 		t,
 		application,

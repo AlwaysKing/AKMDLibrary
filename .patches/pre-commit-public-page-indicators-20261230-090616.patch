@@ -1,0 +1,1038 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index 8508565..86bfba9 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -171,7 +171,7 @@ func New(cfg Config) (*App, error) {
+ 	desktopHandler := handler.NewDesktopHandler(authService)
+ 	userHandler := handler.NewUserHandler(userService)
+ 	spaceHandler := handler.NewSpaceHandler(spaceService, authService, cfg.DesktopMode)
+-	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService)
++	pageHandler := handler.NewPageHandler(pageService, assetService, spaceService, authService, publicPageService)
+ 	uploadHandler := handler.NewUploadHandler(assetService, spaceService, uploadDir, iconDir, coverDir)
+ 	prefHandler := handler.NewPreferenceHandler(prefService)
+ 	personalHandler := handler.NewPersonalHandler(personalService)
+@@ -180,7 +180,7 @@ func New(cfg Config) (*App, error) {
+ 	claudeHandler := handler.NewClaudeHandler(claudeConfigStore, claudeManager)
+ 	unsplashHandler := handler.NewUnsplashHandler(prefService)
+ 	gitHandler := handler.NewGitHandler(gitService, spaceService)
+-	searchHandler := handler.NewSearchHandler(searchService, spaceService)
++	searchHandler := handler.NewSearchHandler(searchService, spaceService, publicPageService)
+ 	filesHandler := handler.NewFilesHandler(docsDir, spaceService)
+ 	syncedBlockHandler := handler.NewSyncedBlockHandler(pageService, spaceService)
+ 	databaseHandler := handler.NewDatabaseHandler(databaseService, spaceService)
+diff --git a/backend/internal/app/public_page_test.go b/backend/internal/app/public_page_test.go
+index 6030cb3..6b0c085 100644
+--- a/backend/internal/app/public_page_test.go
++++ b/backend/internal/app/public_page_test.go
+@@ -38,6 +38,40 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
+ 	if !settings.Published || settings.AccessKey == "" || !settings.HasPassword {
+ 		t.Fatalf("unexpected publication settings: %#v", settings)
+ 	}
++	assertTreePublished := func(want bool) {
++		t.Helper()
++		status, body := doAuthorizationTestRequest(
++			t,
++			application,
++			http.MethodGet,
++			"/api/spaces/"+space.Slug+"/pages",
++			token,
++			nil,
++		)
++		if status != http.StatusOK {
++			t.Fatalf("page tree status = %d, body = %s", status, body)
++		}
++		var tree []*model.PageNode
++		if err := json.Unmarshal(body, &tree); err != nil {
++			t.Fatal(err)
++		}
++		var find func([]*model.PageNode) bool
++		find = func(nodes []*model.PageNode) bool {
++			for _, node := range nodes {
++				if node.ID == page.ID {
++					return node.IsPublished
++				}
++				if find(node.Children) {
++					return true
++				}
++			}
++			return false
++		}
++		if got := find(tree); got != want {
++			t.Fatalf("page tree published = %t, want %t", got, want)
++		}
++	}
++	assertTreePublished(true)
+ 
+ 	infoStatus, infoBody := doAuthorizationTestRequest(
+ 		t,
+@@ -137,6 +171,7 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
+ 	if missingStatus != http.StatusNotFound {
+ 		t.Fatalf("unpublished info status = %d, want %d", missingStatus, http.StatusNotFound)
+ 	}
++	assertTreePublished(false)
+ 	missingPageStatus, _ := doAuthorizationTestRequest(
+ 		t,
+ 		application,
+diff --git a/backend/internal/handler/page_handler.go b/backend/internal/handler/page_handler.go
+index 467f150..f9797e6 100644
+--- a/backend/internal/handler/page_handler.go
++++ b/backend/internal/handler/page_handler.go
+@@ -15,18 +15,20 @@ import (
+ )
+ 
+ type PageHandler struct {
+-	pageService  *service.PageService
+-	assetService *service.AssetService
+-	spaceService *service.SpaceService
+-	authService  *service.AuthService
++	pageService       *service.PageService
++	assetService      *service.AssetService
++	spaceService      *service.SpaceService
++	authService       *service.AuthService
++	publicPageService *service.PublicPageService
+ }
+ 
+-func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
++func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService, publicPageService *service.PublicPageService) *PageHandler {
+ 	return &PageHandler{
+-		pageService:  pageService,
+-		assetService: assetService,
+-		spaceService: spaceService,
+-		authService:  authService,
++		pageService:       pageService,
++		assetService:      assetService,
++		spaceService:      spaceService,
++		authService:       authService,
++		publicPageService: publicPageService,
+ 	}
+ }
+ 
+@@ -82,6 +84,10 @@ func (h *PageHandler) GetTree(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// Enrich tree with database IDs and metadata
+ 	h.pageService.EnrichTreeWithDB(slug, tree)
++	if err := h.publicPageService.EnrichPageTree(slug, tree); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(tree)
+@@ -104,6 +110,10 @@ func (h *PageHandler) GetByID(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusNotFound)
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 	log.Printf("[page-debug] handler.GetByID service-ok slug=%s pageID=%s filePath=%s contentBytes=%d elapsed=%s", slug, pageID, page.FilePath, len(page.Content), time.Since(start))
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+@@ -147,6 +157,10 @@ func (h *PageHandler) Create(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	w.WriteHeader(http.StatusCreated)
+@@ -170,6 +184,10 @@ func (h *PageHandler) Update(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(page)
+@@ -192,6 +210,10 @@ func (h *PageHandler) UpdateMeta(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(page)
+@@ -354,6 +376,10 @@ func (h *PageHandler) ListStarred(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, pages); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(pages)
+@@ -378,6 +404,10 @@ func (h *PageHandler) ListRecent(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, err.Error(), http.StatusInternalServerError)
+ 		return
+ 	}
++	if err := h.publicPageService.EnrichPages(slug, pages); err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
+ 
+ 	w.Header().Set("Content-Type", "application/json")
+ 	json.NewEncoder(w).Encode(pages)
+diff --git a/backend/internal/handler/search_handler.go b/backend/internal/handler/search_handler.go
+index 3b3cfe2..1276f9f 100644
+--- a/backend/internal/handler/search_handler.go
++++ b/backend/internal/handler/search_handler.go
+@@ -14,19 +14,21 @@ import (
+ // per line). Each line is flushed immediately so the frontend can render
+ // matches progressively as the walker finds them.
+ type SearchHandler struct {
+-	searchService *service.SearchService
+-	spaceService  *service.SpaceService
++	searchService     *service.SearchService
++	spaceService      *service.SpaceService
++	publicPageService *service.PublicPageService
+ }
+ 
+-func NewSearchHandler(searchService *service.SearchService, spaceService *service.SpaceService) *SearchHandler {
+-	return &SearchHandler{searchService: searchService, spaceService: spaceService}
++func NewSearchHandler(searchService *service.SearchService, spaceService *service.SpaceService, publicPageService *service.PublicPageService) *SearchHandler {
++	return &SearchHandler{searchService: searchService, spaceService: spaceService, publicPageService: publicPageService}
+ }
+ 
+ // Stream handles GET /api/spaces/{slug}/search/stream?q=&subtree=&mode=title|all
+ //
+ // Response:
+-//   Content-Type: application/x-ndjson
+-//   Transfer-Encoding: chunked
++//
++//	Content-Type: application/x-ndjson
++//	Transfer-Encoding: chunked
+ //
+ // Body: one SearchHit JSON object per line. Client splits on "\n" and parses.
+ // The request's context (cancelled when client closes the connection) is
+@@ -52,6 +54,11 @@ func (h *SearchHandler) Stream(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "Space path not resolvable", http.StatusNotFound)
+ 		return
+ 	}
++	publishedPageIDs, err := h.publicPageService.PublishedPageIDs(slug)
++	if err != nil {
++		http.Error(w, "Failed to load public page state", http.StatusInternalServerError)
++		return
++	}
+ 
+ 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+ 	if q == "" {
+@@ -83,6 +90,7 @@ func (h *SearchHandler) Stream(w http.ResponseWriter, r *http.Request) {
+ 
+ 	go func() {
+ 		emitErr <- h.searchService.StreamSearch(r.Context(), spacePath, subtree, q, mode, func(hit service.SearchHit) error {
++			hit.IsPublished = publishedPageIDs[hit.PageID]
+ 			if err := encoder.Encode(hit); err != nil {
+ 				return err
+ 			}
+diff --git a/backend/internal/model/page.go b/backend/internal/model/page.go
+index 06ce7ed..ee0ac80 100644
+--- a/backend/internal/model/page.go
++++ b/backend/internal/model/page.go
+@@ -3,41 +3,43 @@ package model
+ import "time"
+ 
+ type Page struct {
+-	ID        string    `json:"id" db:"id"`
+-	SpaceID   int       `json:"space_id" db:"-"` // filled from context, not stored in space DB
+-	Title     string    `json:"title" db:"title"`
+-	FilePath  string    `json:"file_path" db:"file_path"`
+-	Icon      string    `json:"icon" db:"icon"`
+-	CoverURL  string    `json:"cover_url" db:"cover_url"`
+-	FullPage    bool      `json:"full_page" db:"full_page"`
+-	IsLocked    bool      `json:"is_locked" db:"is_locked"`
+-	IconLarge   bool      `json:"icon_large" db:"-"`
+-	CoverOffset int       `json:"cover_offset" db:"-"`
+-	SortOrder   float64   `json:"sort_order" db:"sort_order"`
+-	IsStarred     bool       `json:"is_starred" db:"is_starred"`
++	ID             string     `json:"id" db:"id"`
++	SpaceID        int        `json:"space_id" db:"-"` // filled from context, not stored in space DB
++	Title          string     `json:"title" db:"title"`
++	FilePath       string     `json:"file_path" db:"file_path"`
++	Icon           string     `json:"icon" db:"icon"`
++	CoverURL       string     `json:"cover_url" db:"cover_url"`
++	FullPage       bool       `json:"full_page" db:"full_page"`
++	IsLocked       bool       `json:"is_locked" db:"is_locked"`
++	IconLarge      bool       `json:"icon_large" db:"-"`
++	CoverOffset    int        `json:"cover_offset" db:"-"`
++	SortOrder      float64    `json:"sort_order" db:"sort_order"`
++	IsStarred      bool       `json:"is_starred" db:"is_starred"`
++	IsPublished    bool       `json:"is_published,omitempty" db:"-"`
+ 	LastAccessedAt *time.Time `json:"last_accessed_at,omitempty" db:"last_accessed_at"`
+-	CreatedAt time.Time `json:"created_at" db:"created_at"`
+-	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+-	Content   string    `json:"content,omitempty"`
+-	Children  []*Page   `json:"children,omitempty"`
++	CreatedAt      time.Time  `json:"created_at" db:"created_at"`
++	UpdatedAt      time.Time  `json:"updated_at" db:"updated_at"`
++	Content        string     `json:"content,omitempty"`
++	Children       []*Page    `json:"children,omitempty"`
+ }
+ 
+ type PageNode struct {
+-	ID        string      `json:"id"`
+-	Title     string      `json:"title"`
+-	Icon      string      `json:"icon"`
+-	FullPage  *bool       `json:"full_page,omitempty"`
+-	IsLocked  *bool       `json:"is_locked,omitempty"`
+-	IsStarred *bool       `json:"is_starred,omitempty"`
+-	SortOrder float64     `json:"sort_order"`
+-	FilePath  string      `json:"file_path"`
+-	Children  []*PageNode `json:"children,omitempty"`
++	ID          string      `json:"id"`
++	Title       string      `json:"title"`
++	Icon        string      `json:"icon"`
++	FullPage    *bool       `json:"full_page,omitempty"`
++	IsLocked    *bool       `json:"is_locked,omitempty"`
++	IsStarred   *bool       `json:"is_starred,omitempty"`
++	IsPublished bool        `json:"is_published,omitempty"`
++	SortOrder   float64     `json:"sort_order"`
++	FilePath    string      `json:"file_path"`
++	Children    []*PageNode `json:"children,omitempty"`
+ }
+ 
+ type CreatePageRequest struct {
+-	Title     string `json:"title"`
+-	ParentID  *string `json:"parent_id,omitempty"`
+-	Icon      string `json:"icon"`
++	Title    string  `json:"title"`
++	ParentID *string `json:"parent_id,omitempty"`
++	Icon     string  `json:"icon"`
+ }
+ 
+ type UpdatePageRequest struct {
+diff --git a/backend/internal/repository/public_page_repo.go b/backend/internal/repository/public_page_repo.go
+index 20da875..0d6d564 100644
+--- a/backend/internal/repository/public_page_repo.go
++++ b/backend/internal/repository/public_page_repo.go
+@@ -68,6 +68,27 @@ func (r *PublicPageRepository) GetByPage(spaceID int, pageID string) (*model.Pub
+ 	return scanPublicPage(row)
+ }
+ 
++func (r *PublicPageRepository) ListPublishedPageIDs(spaceID int) (map[string]bool, error) {
++	rows, err := r.db.Query(`SELECT page_id FROM public_pages WHERE space_id = ?`, spaceID)
++	if err != nil {
++		return nil, fmt.Errorf("failed to list published pages: %w", err)
++	}
++	defer rows.Close()
++
++	pageIDs := make(map[string]bool)
++	for rows.Next() {
++		var pageID string
++		if err := rows.Scan(&pageID); err != nil {
++			return nil, fmt.Errorf("failed to scan published page id: %w", err)
++		}
++		pageIDs[pageID] = true
++	}
++	if err := rows.Err(); err != nil {
++		return nil, fmt.Errorf("failed to iterate published pages: %w", err)
++	}
++	return pageIDs, nil
++}
++
+ func (r *PublicPageRepository) UpdateSettings(
+ 	id int64,
+ 	passwordHash *string,
+diff --git a/backend/internal/service/public_page_service.go b/backend/internal/service/public_page_service.go
+index 1c58411..a954c12 100644
+--- a/backend/internal/service/public_page_service.go
++++ b/backend/internal/service/public_page_service.go
+@@ -104,6 +104,45 @@ func (s *PublicPageService) GetSettings(spaceSlug, pageID string) (*model.Public
+ 	return publicPageSettings(publicPage), nil
+ }
+ 
++func (s *PublicPageService) EnrichPageTree(spaceSlug string, tree []*model.PageNode) error {
++	publishedPageIDs, err := s.PublishedPageIDs(spaceSlug)
++	if err != nil {
++		return err
++	}
++	var markPublished func(nodes []*model.PageNode)
++	markPublished = func(nodes []*model.PageNode) {
++		for _, node := range nodes {
++			node.IsPublished = publishedPageIDs[node.ID]
++			if len(node.Children) > 0 {
++				markPublished(node.Children)
++			}
++		}
++	}
++	markPublished(tree)
++	return nil
++}
++
++func (s *PublicPageService) EnrichPages(spaceSlug string, pages []*model.Page) error {
++	publishedPageIDs, err := s.PublishedPageIDs(spaceSlug)
++	if err != nil {
++		return err
++	}
++	for _, page := range pages {
++		if page != nil {
++			page.IsPublished = publishedPageIDs[page.ID]
++		}
++	}
++	return nil
++}
++
++func (s *PublicPageService) PublishedPageIDs(spaceSlug string) (map[string]bool, error) {
++	space, err := s.spaceRepo.GetBySlug(spaceSlug)
++	if err != nil {
++		return nil, err
++	}
++	return s.repo.ListPublishedPageIDs(space.ID)
++}
++
+ func (s *PublicPageService) Publish(
+ 	spaceSlug, pageID string,
+ 	req *model.UpdatePublicPageRequest,
+diff --git a/backend/internal/service/search_service.go b/backend/internal/service/search_service.go
+index fbb75c3..43b2e2a 100644
+--- a/backend/internal/service/search_service.go
++++ b/backend/internal/service/search_service.go
+@@ -18,8 +18,8 @@ import (
+ type SearchMode string
+ 
+ const (
+-	SearchModeTitle      SearchMode = "title" // filename only
+-	SearchModeTitleBody  SearchMode = "all"   // filename + body
++	SearchModeTitle     SearchMode = "title" // filename only
++	SearchModeTitleBody SearchMode = "all"   // filename + body
+ )
+ 
+ // SearchHit is one streamed match. PageID is read from frontmatter so the
+@@ -27,10 +27,11 @@ const (
+ // has no UUID assigned yet — frontend should still show the result but may
+ // not be able to jump directly.
+ type SearchHit struct {
+-	PageID    string `json:"page_id"`
+-	Path      string `json:"path"`      // repo-root relative, e.g. "subdir/file.md"
+-	Title     string `json:"title"`     // basename without .md
+-	MatchType string `json:"match_type"` // "filename" | "content"
++	PageID      string `json:"page_id"`
++	Path        string `json:"path"`       // repo-root relative, e.g. "subdir/file.md"
++	Title       string `json:"title"`      // basename without .md
++	MatchType   string `json:"match_type"` // "filename" | "content"
++	IsPublished bool   `json:"is_published,omitempty"`
+ }
+ 
+ // SearchService walks a space's docs directory looking for files that match a
+diff --git a/frontend/src/api/pages.ts b/frontend/src/api/pages.ts
+index 95efa89..5634f14 100644
+--- a/frontend/src/api/pages.ts
++++ b/frontend/src/api/pages.ts
+@@ -13,6 +13,7 @@ export interface Page {
+   cover_offset?: number;
+   sort_order: number;
+   is_starred?: boolean;
++  is_published?: boolean;
+   last_accessed_at?: string;
+   created_at: string;
+   updated_at: string;
+diff --git a/frontend/src/api/search.ts b/frontend/src/api/search.ts
+index 807f3a3..c4932d1 100644
+--- a/frontend/src/api/search.ts
++++ b/frontend/src/api/search.ts
+@@ -13,6 +13,7 @@ export interface SearchHit {
+   path: string;
+   title: string;
+   match_type: 'filename' | 'content';
++  is_published?: boolean;
+ }
+ 
+ export interface StreamSearchOptions {
+diff --git a/frontend/src/components/Editor/Breadcrumb.tsx b/frontend/src/components/Editor/Breadcrumb.tsx
+index fc0c9ef..92c1419 100644
+--- a/frontend/src/components/Editor/Breadcrumb.tsx
++++ b/frontend/src/components/Editor/Breadcrumb.tsx
+@@ -4,16 +4,19 @@ import { useSpaceStore } from '../../stores/spaceStore';
+ import { pagesApi, Page } from '../../api/pages';
+ import { Space } from '../../api/spaces';
+ import { useState, useRef, useEffect, Fragment } from 'react';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ export interface BreadcrumbTrailItem {
+   label: string;
+   onClick?: () => void;
++  isPublished?: boolean;
+   /** 同级页面：悬停时展开下拉，用于在平级页面之间跳转 */
+   siblings?: Array<{ label: string; onClick?: () => void; icon?: React.ReactNode; active?: boolean }>;
+ }
+ 
+ interface BreadcrumbProps {
+   pageTitle?: string;
++  pagePublished?: boolean;
+   spaceSlug: string;
+   rootLabel?: string;
+   actions?: React.ReactNode;
+@@ -88,8 +91,9 @@ function CascadingPageItem({ page, spaceSlug, onClose }: { page: Page; spaceSlug
+             <FileText className="w-[18px] h-[18px] text-[#91918e]" strokeWidth={1.7} />
+           )}
+         </span>
+-        <span className={`text-sm font-medium truncate flex-1 ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}>
+-          {page.title || '未命名页面'}
++        <span className={`flex min-w-0 flex-1 items-center gap-1 text-sm font-medium ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}>
++          <span className="truncate">{page.title || '未命名页面'}</span>
++          {page.is_published && <PublishedPageIcon />}
+         </span>
+         {hasChildren && (
+           <ChevronRight className={`w-3 h-3 text-[#ada9a3] ml-1 flex-shrink-0 transition-transform duration-150 ${flipLeft ? 'rotate-180' : ''}`} />
+@@ -139,6 +143,7 @@ function BreadcrumbPageItem({ page, siblings, spaceSlug, isLast, isOpen, onMouse
+         </span>
+         {!page.icon && <FileText className="w-3.5 h-3.5 text-[#91918e] flex-shrink-0" strokeWidth={1.7} />}
+         <span className="truncate">{page.title || '未命名页面'}</span>
++        {page.is_published && <PublishedPageIcon />}
+       </span>
+       {isOpen && siblings.length > 0 && (
+         <div className="absolute left-0 top-full mt-1 w-[240px] bg-white border border-notion-border rounded-lg shadow-lg z-50 py-1.5 px-1.5">
+@@ -157,10 +162,11 @@ function BreadcrumbPageItem({ page, siblings, spaceSlug, isLast, isOpen, onMouse
+                   <FileText className="w-[18px] h-[18px] text-[#91918e]" strokeWidth={1.7} />
+                 )}
+               </span>
+-              <span className={`text-sm font-medium truncate flex-1 ${
++              <span className={`flex min-w-0 flex-1 items-center gap-1 text-sm font-medium ${
+                 location.pathname.includes(`/p/${sibling.id}`) ? 'text-notion-text' : 'text-notion-sidebarText'
+               }`}>
+-                {sibling.title || '未命名页面'}
++                <span className="truncate">{sibling.title || '未命名页面'}</span>
++                {sibling.is_published && <PublishedPageIcon />}
+               </span>
+             </div>
+           ))}
+@@ -261,7 +267,7 @@ function findPagePath(pages: Page[], targetId: string, path: Page[] = []): Page[
+ 
+ type ActiveItem = 'space' | number | string | null;
+ 
+-export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, leading, trail }: BreadcrumbProps) {
++export default function Breadcrumb({ pageTitle, pagePublished = false, spaceSlug, rootLabel, actions, leading, trail }: BreadcrumbProps) {
+   const navigate = useNavigate();
+   const { currentSpace, pageTree, spaces } = useSpaceStore();
+   const { sidebarCollapsed, toggleSidebar } = useOutletContext<{ sidebarCollapsed: boolean; toggleSidebar: () => void }>();
+@@ -428,13 +434,17 @@ export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, l
+               {item.onClick ? (
+                 <button
+                   type="button"
+-                  className={`max-w-[200px] truncate rounded px-1.5 py-0.5 text-notion-text transition-colors hover:bg-notion-hover ${isOpen ? 'bg-notion-hover' : ''}`}
++                  className={`flex max-w-[200px] items-center gap-1 rounded px-1.5 py-0.5 text-notion-text transition-colors hover:bg-notion-hover ${isOpen ? 'bg-notion-hover' : ''}`}
+                   onClick={item.onClick}
+                 >
+-                  {item.label}
++                  <span className="truncate">{item.label}</span>
++                  {item.isPublished && <PublishedPageIcon />}
+                 </button>
+               ) : (
+-                <span className="max-w-[200px] truncate px-1.5 py-0.5 text-notion-text">{item.label}</span>
++                <span className="flex max-w-[200px] items-center gap-1 truncate px-1.5 py-0.5 text-notion-text">
++                  <span className="truncate">{item.label}</span>
++                  {item.isPublished && <PublishedPageIcon />}
++                </span>
+               )}
+               {hasSiblings && isOpen && (
+                 <div className="absolute left-0 top-full mt-1 w-[240px] rounded-lg border border-notion-border bg-white py-1.5 px-1.5 shadow-lg z-50">
+@@ -481,7 +491,10 @@ export default function Breadcrumb({ pageTitle, spaceSlug, rootLabel, actions, l
+       {!pagePath && pageTitle && (
+         <>
+           <ChevronRight className="w-4 h-4 flex-shrink-0" />
+-          <span className="text-notion-text px-1.5 py-0.5">{pageTitle}</span>
++          <span className="flex max-w-[200px] items-center gap-1 px-1.5 py-0.5 text-notion-text">
++            <span className="truncate">{pageTitle}</span>
++            {pagePublished && <PublishedPageIcon />}
++          </span>
+         </>
+       )}
+       </div>
+diff --git a/frontend/src/components/Editor/LinkPreviewCard.tsx b/frontend/src/components/Editor/LinkPreviewCard.tsx
+index c410867..2d52bbf 100644
+--- a/frontend/src/components/Editor/LinkPreviewCard.tsx
++++ b/frontend/src/components/Editor/LinkPreviewCard.tsx
+@@ -6,6 +6,7 @@
+ import React, { useState, useRef, useEffect, useCallback } from 'react';
+ import { createPortal } from 'react-dom';
+ import { mentionMetaCache, LinkMeta } from './MentionMetaCache';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ function isImageIcon(icon: string): boolean {
+   return icon.startsWith('/') || icon.startsWith('http');
+@@ -214,6 +215,7 @@ const LinkPreviewCard: React.FC = () => {
+           <span className="link-preview-title">
+             {meta?.title || url}
+           </span>
++          {meta?.is_published && <PublishedPageIcon />}
+         </div>
+         <button
+           className="link-preview-more-btn"
+diff --git a/frontend/src/components/Editor/MentionMetaCache.ts b/frontend/src/components/Editor/MentionMetaCache.ts
+index 23edf00..4a3d4b9 100644
+--- a/frontend/src/components/Editor/MentionMetaCache.ts
++++ b/frontend/src/components/Editor/MentionMetaCache.ts
+@@ -10,6 +10,7 @@ export interface LinkMeta {
+   image_url: string;
+   is_internal?: boolean;
+   page_id?: string;
++  is_published?: boolean;
+ }
+ 
+ const META_FAILURE_COOLDOWN_MS = 30000;
+@@ -64,6 +65,7 @@ class MentionMetaCacheClass {
+             image_url: '',
+             is_internal: true,
+             page_id: page.id,
++            is_published: !!page.is_published,
+           };
+           this.cache.set(relativePath, result);
+           this.failed.delete(relativePath);
+diff --git a/frontend/src/components/Editor/PageEditor.tsx b/frontend/src/components/Editor/PageEditor.tsx
+index c2f17f6..7280c01 100644
+--- a/frontend/src/components/Editor/PageEditor.tsx
++++ b/frontend/src/components/Editor/PageEditor.tsx
+@@ -713,6 +713,33 @@ function createDefaultInternalPageIcon() {
+   return svg;
+ }
+ 
++function createPublishedPageIcon() {
++  const svgNS = 'http://www.w3.org/2000/svg';
++  const wrapper = document.createElement('span');
++  wrapper.className = 'mention-badge-public-icon';
++  wrapper.setAttribute('title', '已公开发布');
++  wrapper.setAttribute('aria-label', '已公开发布');
++
++  const svg = document.createElementNS(svgNS, 'svg');
++  svg.setAttribute('viewBox', '0 0 24 24');
++  svg.setAttribute('fill', 'none');
++  svg.setAttribute('stroke', 'currentColor');
++  svg.setAttribute('stroke-width', '1.9');
++  svg.setAttribute('stroke-linecap', 'round');
++  svg.setAttribute('stroke-linejoin', 'round');
++
++  for (const d of [
++    'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20',
++    'M2 12h20',
++  ]) {
++    const path = document.createElementNS(svgNS, 'path');
++    path.setAttribute('d', d);
++    svg.appendChild(path);
++  }
++  wrapper.appendChild(svg);
++  return wrapper;
++}
++
+ // Override zh dictionary: reorganize groups + rename toggle headings
+ const customZh = {
+   ...zh,
+@@ -2551,6 +2578,7 @@ function buildInternalLinkDecorations(doc: any, spaceSlug: string, _editorView?:
+         titleEl.className = 'mention-badge-title';
+         titleEl.textContent = meta.title;
+         badge.appendChild(titleEl);
++        if (meta.is_published) badge.appendChild(createPublishedPageIcon());
+       } else {
+         // No meta yet: show URL, fetch in background
+         const iconWrap = document.createElement('span');
+@@ -2626,6 +2654,7 @@ function buildInternalLinkDecorations(doc: any, spaceSlug: string, _editorView?:
+ 
+     badge.appendChild(icon);
+     badge.appendChild(title);
++    if (meta?.isPublished) badge.appendChild(createPublishedPageIcon());
+     badge.appendChild(arrow);
+ 
+     // Click handler for navigation
+diff --git a/frontend/src/components/Editor/PageMetaCache.ts b/frontend/src/components/Editor/PageMetaCache.ts
+index ea70559..1250d0c 100644
+--- a/frontend/src/components/Editor/PageMetaCache.ts
++++ b/frontend/src/components/Editor/PageMetaCache.ts
+@@ -8,6 +8,7 @@ import { Page, pagesApi } from '../../api/pages';
+ export interface PageMeta {
+   icon: string | null;
+   title: string;
++  isPublished: boolean;
+ }
+ 
+ class PageMetaCache {
+@@ -21,6 +22,7 @@ class PageMetaCache {
+         this.cache.set(page.id, {
+           icon: page.icon || null,
+           title: page.title || '未命名',
++          isPublished: !!page.is_published,
+         });
+         if (page.children) walk(page.children);
+       }
+@@ -44,7 +46,11 @@ class PageMetaCache {
+ 
+     const promise = pagesApi.get(spaceSlug, pageId)
+       .then(page => {
+-        const meta: PageMeta = { icon: page.icon || null, title: page.title || '未命名' };
++        const meta: PageMeta = {
++          icon: page.icon || null,
++          title: page.title || '未命名',
++          isPublished: !!page.is_published,
++        };
+         this.cache.set(pageId, meta);
+         this.pending.delete(pageId);
+         return meta;
+diff --git a/frontend/src/components/Editor/PageReferenceBlock.tsx b/frontend/src/components/Editor/PageReferenceBlock.tsx
+index 62a5ab9..02faf4f 100644
+--- a/frontend/src/components/Editor/PageReferenceBlock.tsx
++++ b/frontend/src/components/Editor/PageReferenceBlock.tsx
+@@ -5,6 +5,7 @@ import { FileText } from 'lucide-react';
+ import { useSpaceStore } from '../../stores/spaceStore';
+ import { pagesApi, Page } from '../../api/pages';
+ import { getEditorPageContext } from './EditorPageContext';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ function findPageInTree(tree: Page[], pageId: string): Page | null {
+   for (const page of tree) {
+@@ -108,6 +109,7 @@ function PageReferenceComponent({ block, editor }: any) {
+           )}
+         </span>
+         <span className="text-sm font-medium text-notion-text">{page.title || '未命名页面'}</span>
++        {page.is_published && <PublishedPageIcon />}
+       </div>
+     </div>
+   );
+diff --git a/frontend/src/components/Editor/SubpageBlock.tsx b/frontend/src/components/Editor/SubpageBlock.tsx
+index d11b270..0cffc56 100644
+--- a/frontend/src/components/Editor/SubpageBlock.tsx
++++ b/frontend/src/components/Editor/SubpageBlock.tsx
+@@ -160,6 +160,7 @@ function SubpageComponent({ block, editor }: any) {
+       icon={page.icon}
+       title={page.title}
+       pageId={pageId}
++      published={!!page.is_published}
+       onClick={handleClick}
+       titleText="点击打开页面"
+     />
+diff --git a/frontend/src/components/Editor/SubpageRow.tsx b/frontend/src/components/Editor/SubpageRow.tsx
+index 1d84920..856e9f7 100644
+--- a/frontend/src/components/Editor/SubpageRow.tsx
++++ b/frontend/src/components/Editor/SubpageRow.tsx
+@@ -1,10 +1,12 @@
+ import { useEffect, useRef, useState } from 'react';
+ import { Lock } from 'lucide-react';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ interface SubpageRowProps {
+   icon?: string;
+   title: string;
+   pageId?: string;
++  published?: boolean;
+   masked?: boolean;
+   onClick?: () => void;
+   titleText?: string;
+@@ -14,6 +16,7 @@ export default function SubpageRow({
+   icon,
+   title,
+   pageId,
++  published = false,
+   masked = false,
+   onClick,
+   titleText,
+@@ -56,6 +59,7 @@ export default function SubpageRow({
+       >
+         {title || '未命名页面'}
+       </span>
++      {published && !masked && <PublishedPageIcon />}
+       {masked && (
+         <span className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 bg-white/70 text-sm text-notion-textSecondary backdrop-blur-[1px]">
+           <Lock className="h-3.5 w-3.5" strokeWidth={1.7} />
+diff --git a/frontend/src/components/Editor/database/DatabaseRowView.tsx b/frontend/src/components/Editor/database/DatabaseRowView.tsx
+index 1a24459..b478151 100644
+--- a/frontend/src/components/Editor/database/DatabaseRowView.tsx
++++ b/frontend/src/components/Editor/database/DatabaseRowView.tsx
+@@ -68,6 +68,7 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
+   const [gitState, setGitState] = useState<GitRepoState | null>(null);
+   const [committing, setCommitting] = useState(false);
+   const [parentPageTitle, setParentPageTitle] = useState('');
++  const [parentPagePublished, setParentPagePublished] = useState(false);
+   const [searchParams] = useSearchParams();
+   const fromPageId = searchParams.get('from');
+   const orderParam = searchParams.get('order');
+@@ -117,16 +118,29 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
+ 
+   // 面包屑中间层：来源页面（空间 / 页面 / subpage）
+   useEffect(() => {
+-    if (!fromPageId) { setParentPageTitle(''); return; }
++    if (!fromPageId) {
++      setParentPageTitle('');
++      setParentPagePublished(false);
++      return;
++    }
+     const current = usePageStore.getState().currentPage;
+     if (current?.id === fromPageId) {
+       setParentPageTitle(current.title || '未命名页面');
++      setParentPagePublished(!!current.is_published);
+       return;
+     }
+     let alive = true;
+     pagesApi.get(spaceSlug, fromPageId)
+-      .then((page) => { if (alive) setParentPageTitle(page.title || '未命名页面'); })
+-      .catch(() => { if (alive) setParentPageTitle(''); });
++      .then((page) => {
++        if (!alive) return;
++        setParentPageTitle(page.title || '未命名页面');
++        setParentPagePublished(!!page.is_published);
++      })
++      .catch(() => {
++        if (!alive) return;
++        setParentPageTitle('');
++        setParentPagePublished(false);
++      });
+     return () => { alive = false; };
+   }, [fromPageId, spaceSlug]);
+ 
+@@ -482,7 +496,7 @@ export default function DatabaseRowView({ spaceSlug, dbId, rowId, onOpenFull, on
+         <Breadcrumb
+           pageTitle={titleValue || '未命名'}
+           spaceSlug={spaceSlug}
+-          trail={parentPageTitle ? [{ label: parentPageTitle, onClick: onBack }] : undefined}
++          trail={parentPageTitle ? [{ label: parentPageTitle, onClick: onBack, isPublished: parentPagePublished }] : undefined}
+           leading={(
+             <button type="button" className="akdb-row-view-tool-btn" aria-label="返回数据库" title="返回数据库" onClick={onBack}>
+               <ArrowLeft size={16} strokeWidth={2} />
+diff --git a/frontend/src/components/PublishedPageIcon.tsx b/frontend/src/components/PublishedPageIcon.tsx
+new file mode 100644
+index 0000000..4b32e95
+--- /dev/null
++++ b/frontend/src/components/PublishedPageIcon.tsx
+@@ -0,0 +1,17 @@
++import { Globe2 } from 'lucide-react';
++
++interface PublishedPageIconProps {
++  className?: string;
++}
++
++export default function PublishedPageIcon({ className = '' }: PublishedPageIconProps) {
++  return (
++    <span
++      className={`inline-flex shrink-0 items-center ${className}`}
++      title="已公开发布"
++      aria-label="已公开发布"
++    >
++      <Globe2 className="h-3.5 w-3.5 text-blue-500" strokeWidth={1.9} />
++    </span>
++  );
++}
+diff --git a/frontend/src/components/Search/SearchOverlay.tsx b/frontend/src/components/Search/SearchOverlay.tsx
+index 46c21a6..3202639 100644
+--- a/frontend/src/components/Search/SearchOverlay.tsx
++++ b/frontend/src/components/Search/SearchOverlay.tsx
+@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
+ import { Search, X, ChevronDown, ChevronRight, FileText, Hash, ListFilter } from 'lucide-react';
+ import { SearchHit, SearchMode, streamSearch } from '../../api/search';
+ import { Page, pagesApi } from '../../api/pages';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ interface SearchOverlayProps {
+   open: boolean;
+@@ -57,7 +58,10 @@ function PageTreePicker({ pages, selectedPath, onSelect }: {
+           {page.icon
+             ? <span className="flex-shrink-0 text-sm leading-none">{page.icon}</span>
+             : <FileText className="w-3 h-3 flex-shrink-0 text-notion-textSecondary" />}
+-          <span className="truncate flex-1">{page.title || '(未命名)'}</span>
++          <span className="flex min-w-0 flex-1 items-center gap-1">
++            <span className="truncate">{page.title || '(未命名)'}</span>
++            {page.is_published && <PublishedPageIcon />}
++          </span>
+         </div>
+         {hasChildren && expanded.has(page.id) && (
+           <div>{page.children!.map(c => renderNode(c, depth + 1))}</div>
+@@ -352,8 +356,9 @@ export default function SearchOverlay({ open, onClose, spaceSlug }: SearchOverla
+                         : <FileText className="w-3.5 h-3.5 text-notion-textSecondary" />}
+                     </div>
+                     <div className="flex-1 min-w-0">
+-                      <div className="text-sm text-notion-text truncate">
+-                        {hit.title || '(未命名)'}
++                      <div className="flex min-w-0 items-center gap-1.5 text-sm text-notion-text">
++                        <span className="truncate">{hit.title || '(未命名)'}</span>
++                        {hit.is_published && <PublishedPageIcon />}
+                       </div>
+                       {hit.path && hit.path !== `${hit.title}.md` && (
+                         <div className="text-xs text-notion-textSecondary truncate mt-0.5">
+diff --git a/frontend/src/components/Sidebar/MoveToDialog.tsx b/frontend/src/components/Sidebar/MoveToDialog.tsx
+index a3700e3..b6e5002 100644
+--- a/frontend/src/components/Sidebar/MoveToDialog.tsx
++++ b/frontend/src/components/Sidebar/MoveToDialog.tsx
+@@ -1,6 +1,7 @@
+ import { useState, useRef, useMemo, useCallback } from 'react';
+ import { FileText, ChevronRight, Search } from 'lucide-react';
+ import { Page } from '../../api/pages';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ interface MoveToDialogProps {
+   pageId: string;
+@@ -90,8 +91,9 @@ function MoveToTreeItem({
+           <span className="flex items-center justify-center flex-shrink-0 mr-1.5" style={{ width: '18px', height: '18px' }}>
+             {renderIcon(page.icon)}
+           </span>
+-          <span className="text-sm text-notion-sidebarText truncate">
+-            {page.title || '未命名页面'}
++          <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-notion-sidebarText">
++            <span className="truncate">{page.title || '未命名页面'}</span>
++            {page.is_published && <PublishedPageIcon />}
+           </span>
+         </div>
+       </div>
+@@ -221,7 +223,10 @@ export default function MoveToDialog({ pageId, pageTree, onClose, onMove, positi
+                   <span className="flex items-center justify-center flex-shrink-0 mr-2" style={{ width: '18px', height: '18px' }}>
+                     {renderIcon(page.icon)}
+                   </span>
+-                  <span className="text-sm text-notion-sidebarText truncate">{page.title || '未命名页面'}</span>
++                  <span className="flex min-w-0 flex-1 items-center gap-1 text-sm text-notion-sidebarText">
++                    <span className="truncate">{page.title || '未命名页面'}</span>
++                    {page.is_published && <PublishedPageIcon />}
++                  </span>
+                 </div>
+               ))
+             )
+diff --git a/frontend/src/components/Sidebar/PageTree.tsx b/frontend/src/components/Sidebar/PageTree.tsx
+index 38fd18f..e075c7e 100644
+--- a/frontend/src/components/Sidebar/PageTree.tsx
++++ b/frontend/src/components/Sidebar/PageTree.tsx
+@@ -16,6 +16,7 @@ import {
+ import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
+ import SortablePageTreeItem from './SortablePageTreeItem';
+ import { useSpaceStore } from '../../stores/spaceStore';
++import PublishedPageIcon from '../PublishedPageIcon';
+ import { usePreferenceStore } from '../../stores/preferenceStore';
+ import { usePageStore } from '../../stores/pageStore';
+ import { Page } from '../../api/pages';
+@@ -218,8 +219,9 @@ function DragGhost({ page, level, expandedPageIds }: { page: Page; level: number
+           )}
+         </div>
+         {/* Title */}
+-        <span className="text-sm font-medium truncate text-notion-sidebarText">
+-          {page.title || '未命名页面'}
++        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium text-notion-sidebarText">
++          <span className="truncate">{page.title || '未命名页面'}</span>
++          {page.is_published && <PublishedPageIcon />}
+         </span>
+       </div>
+       {/* Recursively render expanded children */}
+diff --git a/frontend/src/components/Sidebar/PageTreeItem.tsx b/frontend/src/components/Sidebar/PageTreeItem.tsx
+index 3eef2f6..bddf043 100644
+--- a/frontend/src/components/Sidebar/PageTreeItem.tsx
++++ b/frontend/src/components/Sidebar/PageTreeItem.tsx
+@@ -9,6 +9,7 @@ import MoveToDialog from './MoveToDialog';
+ import PageIcon from '../Editor/PageIcon';
+ import { showToast } from '../Toast';
+ import { usePersonalStore } from '../../stores/personalStore';
++import PublishedPageIcon from '../PublishedPageIcon';
+ 
+ interface PageTreeItemProps {
+   page: Page;
+@@ -322,10 +323,15 @@ export default function PageTreeItem({ page, level, expandedPageIds, onToggleExp
+         </button>
+ 
+         {/* Title */}
+-        <span
+-          className={`text-sm font-medium truncate flex-1 cursor-pointer ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}
+-        >
+-          {page.title || '未命名页面'}
++        <span className="flex min-w-0 flex-1 items-center gap-1.5">
++          <span
++            className={`min-w-0 truncate text-sm font-medium cursor-pointer ${isActive ? 'text-notion-text' : 'text-notion-sidebarText'}`}
++          >
++            {page.title || '未命名页面'}
++          </span>
++          {page.is_published && (
++            <PublishedPageIcon />
++          )}
+         </span>
+ 
+         {/* More menu button */}
+diff --git a/frontend/src/pages/PageViewPage.tsx b/frontend/src/pages/PageViewPage.tsx
+index b5ac042..7197bc0 100644
+--- a/frontend/src/pages/PageViewPage.tsx
++++ b/frontend/src/pages/PageViewPage.tsx
+@@ -21,6 +21,7 @@ import { publicationApi, type PublicPageSettings } from '../api/publicPages';
+ import { showToast } from '../components/Toast';
+ import PublicPageSettingsDialog from '../components/PublicPage/PublicPageSettingsDialog';
+ import ToggleSwitch from '../components/ToggleSwitch';
++import PublishedPageIcon from '../components/PublishedPageIcon';
+ import { MoreHorizontal, Loader2, Check, Lock, UploadCloud, Save, ListTodo, CalendarPlus, Globe2 } from 'lucide-react';
+ 
+ // 页面不存在时的提示
+@@ -601,6 +602,9 @@ export default function PageViewPage() {
+   }
+ 
+   const showCover = !!currentPage.cover_url;
++  const isCurrentPagePublished = publicPageSettings
++    ? publicPageSettings.published
++    : !!currentPage.is_published;
+   const handlePublicPageToggle = async () => {
+     if (!activeSpaceSlug || !publicPageSettings || publicPagePublishing) return;
+     const requestContextKey = publicPageContextKey;
+@@ -617,6 +621,7 @@ export default function PageViewPage() {
+           allow_subpages: false,
+         };
+         setPublicPageSettings(nextSettings);
++        void refreshPageTree();
+         showToast('已取消公开发布');
+       } else {
+         const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
+@@ -624,6 +629,7 @@ export default function PageViewPage() {
+         });
+         if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
+         setPublicPageSettings(nextSettings);
++        void refreshPageTree();
+         showToast('页面已公开发布');
+       }
+     } catch {
+@@ -763,6 +769,7 @@ export default function PageViewPage() {
+           onSettingsChange={(nextSettings) => {
+             if (publicPageContextKeyRef.current === publicPageContextKey) {
+               setPublicPageSettings(nextSettings);
++              void refreshPageTree();
+             }
+           }}
+         />
+@@ -770,6 +777,7 @@ export default function PageViewPage() {
+       {/* Breadcrumb — 固定在顶部，不随内容滚动 */}
+       <Breadcrumb
+         pageTitle={currentPage.title}
++        pagePublished={isCurrentPagePublished}
+         spaceSlug={breadcrumbSpaceSlug}
+         rootLabel={isPersonalNote ? '个人空间' : undefined}
+         trail={personalTrail.length > 0 ? personalTrail : undefined}
+@@ -905,6 +913,11 @@ export default function PageViewPage() {
+             data-placeholder="未命名页面"
+           >
+             {currentPage.title || '未命名页面'}
++            {isCurrentPagePublished && (
++              <span contentEditable={false}>
++                <PublishedPageIcon className="ml-2 inline-flex align-middle" />
++              </span>
++            )}
+           </h1>
+ 
+           {/* Editor */}
+diff --git a/frontend/src/styles/globals.css b/frontend/src/styles/globals.css
+index 60dd79c..7542ee5 100644
+--- a/frontend/src/styles/globals.css
++++ b/frontend/src/styles/globals.css
+@@ -2894,6 +2894,19 @@ a.is-internal-link {
+   text-decoration-color: rgba(55, 53, 47, 0.25);
+   text-underline-offset: 10%;
+ }
++.mention-badge-public-icon {
++  display: inline-flex;
++  width: 1.1em;
++  height: 1.1em;
++  align-items: center;
++  justify-content: center;
++  flex-shrink: 0;
++  color: #3b82f6;
++}
++.mention-badge-public-icon svg {
++  width: 100%;
++  height: 100%;
++}
+ .mention-badge-loading {
+   opacity: 0.5;
+ }

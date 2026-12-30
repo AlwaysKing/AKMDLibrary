@@ -15,18 +15,20 @@ import (
 )
 
 type PageHandler struct {
-	pageService  *service.PageService
-	assetService *service.AssetService
-	spaceService *service.SpaceService
-	authService  *service.AuthService
+	pageService       *service.PageService
+	assetService      *service.AssetService
+	spaceService      *service.SpaceService
+	authService       *service.AuthService
+	publicPageService *service.PublicPageService
 }
 
-func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService) *PageHandler {
+func NewPageHandler(pageService *service.PageService, assetService *service.AssetService, spaceService *service.SpaceService, authService *service.AuthService, publicPageService *service.PublicPageService) *PageHandler {
 	return &PageHandler{
-		pageService:  pageService,
-		assetService: assetService,
-		spaceService: spaceService,
-		authService:  authService,
+		pageService:       pageService,
+		assetService:      assetService,
+		spaceService:      spaceService,
+		authService:       authService,
+		publicPageService: publicPageService,
 	}
 }
 
@@ -82,6 +84,10 @@ func (h *PageHandler) GetTree(w http.ResponseWriter, r *http.Request) {
 
 	// Enrich tree with database IDs and metadata
 	h.pageService.EnrichTreeWithDB(slug, tree)
+	if err := h.publicPageService.EnrichPageTree(slug, tree); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(tree)
@@ -102,6 +108,10 @@ func (h *PageHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[page-debug] handler.GetByID service-error slug=%s pageID=%s err=%v elapsed=%s", slug, pageID, err, time.Since(start))
 		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	log.Printf("[page-debug] handler.GetByID service-ok slug=%s pageID=%s filePath=%s contentBytes=%d elapsed=%s", slug, pageID, page.FilePath, len(page.Content), time.Since(start))
@@ -147,6 +157,10 @@ func (h *PageHandler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -170,6 +184,10 @@ func (h *PageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(page)
@@ -189,6 +207,10 @@ func (h *PageHandler) UpdateMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := h.pageService.UpdateMeta(slug, pageID, &req)
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := h.publicPageService.EnrichPages(slug, []*model.Page{page}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -354,6 +376,10 @@ func (h *PageHandler) ListStarred(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if err := h.publicPageService.EnrichPages(slug, pages); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(pages)
@@ -375,6 +401,10 @@ func (h *PageHandler) ListRecent(w http.ResponseWriter, r *http.Request) {
 
 	pages, err := h.pageService.ListRecent(slug, limit)
 	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := h.publicPageService.EnrichPages(slug, pages); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

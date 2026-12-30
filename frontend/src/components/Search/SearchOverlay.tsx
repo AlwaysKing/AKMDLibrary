@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { Search, X, ChevronDown, ChevronRight, FileText, Hash, ListFilter } from 'lucide-react';
 import { SearchHit, SearchMode, streamSearch } from '../../api/search';
 import { Page, pagesApi } from '../../api/pages';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 interface SearchOverlayProps {
   open: boolean;
@@ -57,7 +58,10 @@ function PageTreePicker({ pages, selectedPath, onSelect }: {
           {page.icon
             ? <span className="flex-shrink-0 text-sm leading-none">{page.icon}</span>
             : <FileText className="w-3 h-3 flex-shrink-0 text-notion-textSecondary" />}
-          <span className="truncate flex-1">{page.title || '(未命名)'}</span>
+          <span className="flex min-w-0 flex-1 items-center gap-1">
+            <span className="truncate">{page.title || '(未命名)'}</span>
+            {page.is_published && <PublishedPageIcon />}
+          </span>
         </div>
         {hasChildren && expanded.has(page.id) && (
           <div>{page.children!.map(c => renderNode(c, depth + 1))}</div>
@@ -352,8 +356,9 @@ export default function SearchOverlay({ open, onClose, spaceSlug }: SearchOverla
                         : <FileText className="w-3.5 h-3.5 text-notion-textSecondary" />}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="text-sm text-notion-text truncate">
-                        {hit.title || '(未命名)'}
+                      <div className="flex min-w-0 items-center gap-1.5 text-sm text-notion-text">
+                        <span className="truncate">{hit.title || '(未命名)'}</span>
+                        {hit.is_published && <PublishedPageIcon />}
                       </div>
                       {hit.path && hit.path !== `${hit.title}.md` && (
                         <div className="text-xs text-notion-textSecondary truncate mt-0.5">

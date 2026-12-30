@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
+import PublishedPageIcon from '../PublishedPageIcon';
 
 interface SubpageRowProps {
   icon?: string;
   title: string;
   pageId?: string;
+  published?: boolean;
   masked?: boolean;
   onClick?: () => void;
   titleText?: string;
@@ -14,6 +16,7 @@ export default function SubpageRow({
   icon,
   title,
   pageId,
+  published = false,
   masked = false,
   onClick,
   titleText,
@@ -56,6 +59,7 @@ export default function SubpageRow({
       >
         {title || '未命名页面'}
       </span>
+      {published && !masked && <PublishedPageIcon />}
       {masked && (
         <span className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 bg-white/70 text-sm text-notion-textSecondary backdrop-blur-[1px]">
           <Lock className="h-3.5 w-3.5" strokeWidth={1.7} />

@@ -160,6 +160,7 @@ function SubpageComponent({ block, editor }: any) {
       icon={page.icon}
       title={page.title}
       pageId={pageId}
+      published={!!page.is_published}
       onClick={handleClick}
       titleText="点击打开页面"
     />

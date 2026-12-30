@@ -13,6 +13,7 @@ export interface SearchHit {
   path: string;
   title: string;
   match_type: 'filename' | 'content';
+  is_published?: boolean;
 }
 
 export interface StreamSearchOptions {

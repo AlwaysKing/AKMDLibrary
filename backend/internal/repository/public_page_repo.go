@@ -68,6 +68,27 @@ func (r *PublicPageRepository) GetByPage(spaceID int, pageID string) (*model.Pub
 	return scanPublicPage(row)
 }
 
+func (r *PublicPageRepository) ListPublishedPageIDs(spaceID int) (map[string]bool, error) {
+	rows, err := r.db.Query(`SELECT page_id FROM public_pages WHERE space_id = ?`, spaceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list published pages: %w", err)
+	}
+	defer rows.Close()
+
+	pageIDs := make(map[string]bool)
+	for rows.Next() {
+		var pageID string
+		if err := rows.Scan(&pageID); err != nil {
+			return nil, fmt.Errorf("failed to scan published page id: %w", err)
+		}
+		pageIDs[pageID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate published pages: %w", err)
+	}
+	return pageIDs, nil
+}
+
 func (r *PublicPageRepository) UpdateSettings(
 	id int64,
 	passwordHash *string,
