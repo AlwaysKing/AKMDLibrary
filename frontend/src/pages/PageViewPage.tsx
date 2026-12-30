@@ -622,6 +622,7 @@ export default function PageViewPage() {
         };
         setPublicPageSettings(nextSettings);
         void refreshPageTree();
+        void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
         showToast('已取消公开发布');
       } else {
         const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
@@ -630,6 +631,7 @@ export default function PageViewPage() {
         if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
         setPublicPageSettings(nextSettings);
         void refreshPageTree();
+        void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
         showToast('页面已公开发布');
       }
     } catch {
@@ -770,6 +772,7 @@ export default function PageViewPage() {
             if (publicPageContextKeyRef.current === publicPageContextKey) {
               setPublicPageSettings(nextSettings);
               void refreshPageTree();
+              void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
             }
           }}
         />

@@ -72,6 +72,24 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
 		}
 	}
 	assertTreePublished(true)
+	publishedStatus, publishedBody := doAuthorizationTestRequest(
+		t,
+		application,
+		http.MethodGet,
+		"/api/spaces/"+space.Slug+"/pages/published",
+		token,
+		nil,
+	)
+	if publishedStatus != http.StatusOK {
+		t.Fatalf("published pages status = %d, body = %s", publishedStatus, publishedBody)
+	}
+	var publishedPages []model.Page
+	if err := json.Unmarshal(publishedBody, &publishedPages); err != nil {
+		t.Fatal(err)
+	}
+	if len(publishedPages) != 1 || publishedPages[0].ID != page.ID || !publishedPages[0].IsPublished {
+		t.Fatalf("unexpected published pages: %#v", publishedPages)
+	}
 
 	infoStatus, infoBody := doAuthorizationTestRequest(
 		t,
@@ -172,6 +190,24 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
 		t.Fatalf("unpublished info status = %d, want %d", missingStatus, http.StatusNotFound)
 	}
 	assertTreePublished(false)
+	emptyPublishedStatus, emptyPublishedBody := doAuthorizationTestRequest(
+		t,
+		application,
+		http.MethodGet,
+		"/api/spaces/"+space.Slug+"/pages/published",
+		token,
+		nil,
+	)
+	if emptyPublishedStatus != http.StatusOK {
+		t.Fatalf("empty published pages status = %d, body = %s", emptyPublishedStatus, emptyPublishedBody)
+	}
+	var emptyPublishedPages []model.Page
+	if err := json.Unmarshal(emptyPublishedBody, &emptyPublishedPages); err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyPublishedPages) != 0 {
+		t.Fatalf("unpublished pages still listed: %#v", emptyPublishedPages)
+	}
 	missingPageStatus, _ := doAuthorizationTestRequest(
 		t,
 		application,

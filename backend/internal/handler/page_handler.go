@@ -413,6 +413,20 @@ func (h *PageHandler) ListRecent(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(pages)
 }
 
+func (h *PageHandler) ListPublished(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	if !h.checkSpaceAccess(w, r, slug) {
+		return
+	}
+	pages, err := h.publicPageService.ListPublishedPages(slug)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(pages)
+}
+
 // ClearRecent handles DELETE /api/spaces/{slug}/pages/{id}/recent
 func (h *PageHandler) ClearRecent(w http.ResponseWriter, r *http.Request) {
 	slug := chi.URLParam(r, "slug")

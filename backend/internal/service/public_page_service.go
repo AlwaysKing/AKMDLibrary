@@ -143,6 +143,27 @@ func (s *PublicPageService) PublishedPageIDs(spaceSlug string) (map[string]bool,
 	return s.repo.ListPublishedPageIDs(space.ID)
 }
 
+func (s *PublicPageService) ListPublishedPages(spaceSlug string) ([]*model.Page, error) {
+	space, err := s.spaceRepo.GetBySlug(spaceSlug)
+	if err != nil {
+		return nil, err
+	}
+	pageIDs, err := s.repo.ListPublishedPageIDsOrdered(space.ID)
+	if err != nil {
+		return nil, err
+	}
+	pages := make([]*model.Page, 0, len(pageIDs))
+	for _, pageID := range pageIDs {
+		page, err := s.pageService.GetReadOnlyByID(space.Slug, pageID)
+		if err != nil {
+			continue
+		}
+		page.IsPublished = true
+		pages = append(pages, page)
+	}
+	return pages, nil
+}
+
 func (s *PublicPageService) Publish(
 	spaceSlug, pageID string,
 	req *model.UpdatePublicPageRequest,

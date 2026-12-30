@@ -1,0 +1,11 @@
+M  backend/internal/app/app.go
+M  backend/internal/app/public_page_test.go
+M  backend/internal/handler/page_handler.go
+M  backend/internal/repository/public_page_repo.go
+M  backend/internal/service/public_page_service.go
+M  frontend/src/api/pages.ts
+M  frontend/src/components/Layout/Sidebar.tsx
+M  frontend/src/pages/PageViewPage.tsx
+M  frontend/src/stores/spaceStore.ts
+?? .patches/pre-commit-sidebar-published-groups-20261230-102504-status.txt
+?? .patches/pre-commit-sidebar-published-groups-20261230-102504.patch

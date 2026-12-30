@@ -9,6 +9,7 @@ interface SpaceState {
   // pageTree 是为哪个 slug 加载的；切换 space 后到新树到达前，pageTree 仍是旧值，
   // 调用方需要用这个字段判断 pageTree 是否对当前 slug 有效，避免误用旧 space 的树。
   pageTreeSlug: string | null;
+  publishedPages: Page[];
   starredPages: Page[];
   recentPages: Page[];
   isLoading: boolean;
@@ -19,6 +20,7 @@ interface SpaceState {
   refreshPageTree: () => Promise<void>;
   fetchStarred: (spaceSlug: string) => Promise<void>;
   fetchRecent: (spaceSlug: string) => Promise<void>;
+  fetchPublished: (spaceSlug: string) => Promise<void>;
   refreshStarredAndRecent: () => Promise<void>;
   refreshAll: () => Promise<void>;
 }
@@ -28,6 +30,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
   currentSpace: null,
   pageTree: [],
   pageTreeSlug: null,
+  publishedPages: [],
   starredPages: [],
   recentPages: [],
   isLoading: false,
@@ -47,10 +50,11 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     set({ currentSpace: space });
     if (space) {
       get().fetchPageTree(space.slug);
+      get().fetchPublished(space.slug);
       get().fetchStarred(space.slug);
       get().fetchRecent(space.slug);
     } else {
-      set({ pageTree: [], pageTreeSlug: null, starredPages: [], recentPages: [] });
+      set({ pageTree: [], pageTreeSlug: null, publishedPages: [], starredPages: [], recentPages: [] });
     }
   },
 
@@ -89,6 +93,15 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     }
   },
 
+  fetchPublished: async (spaceSlug) => {
+    try {
+      const pages = await pagesApi.listPublished(spaceSlug);
+      set({ publishedPages: pages || [] });
+    } catch (error: any) {
+      console.error('Failed to fetch published pages:', error);
+    }
+  },
+
   refreshStarredAndRecent: async () => {
     const { currentSpace } = get();
     if (currentSpace) {
@@ -103,6 +116,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
     if (currentSpace) {
       await Promise.all([
         get().fetchPageTree(currentSpace.slug),
+        get().fetchPublished(currentSpace.slug),
         get().fetchStarred(currentSpace.slug),
         get().fetchRecent(currentSpace.slug),
       ]);

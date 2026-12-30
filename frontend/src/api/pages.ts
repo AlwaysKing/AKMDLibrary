@@ -141,6 +141,11 @@ export const pagesApi = {
     return response.data;
   },
 
+  listPublished: async (spaceSlug: string): Promise<Page[]> => {
+    const response = await apiClient.get<Page[]>(`/spaces/${spaceSlug}/pages/published`);
+    return response.data;
+  },
+
   clearRecent: async (spaceSlug: string, pageId: string): Promise<void> => {
     await apiClient.delete(`/spaces/${spaceSlug}/pages/${pageId}/recent`);
   },

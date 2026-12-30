@@ -1,0 +1,424 @@
+diff --git a/backend/internal/app/app.go b/backend/internal/app/app.go
+index 86bfba9..08d5ac1 100644
+--- a/backend/internal/app/app.go
++++ b/backend/internal/app/app.go
+@@ -283,6 +283,7 @@ func New(cfg Config) (*App, error) {
+ 		r.Get("/api/spaces/{slug}/pages", pageHandler.GetTree)
+ 		r.Get("/api/spaces/{slug}/pages/starred", pageHandler.ListStarred)
+ 		r.Get("/api/spaces/{slug}/pages/recent", pageHandler.ListRecent)
++		r.Get("/api/spaces/{slug}/pages/published", pageHandler.ListPublished)
+ 		r.Get("/api/spaces/{slug}/pages/{id}", pageHandler.GetByID)
+ 		r.With(authMiddleware.RequireSpaceReadAccess).Get(
+ 			"/api/spaces/{slug}/pages/{id}/publication",
+diff --git a/backend/internal/app/public_page_test.go b/backend/internal/app/public_page_test.go
+index 6b0c085..a3df5c2 100644
+--- a/backend/internal/app/public_page_test.go
++++ b/backend/internal/app/public_page_test.go
+@@ -72,6 +72,24 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
+ 		}
+ 	}
+ 	assertTreePublished(true)
++	publishedStatus, publishedBody := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/spaces/"+space.Slug+"/pages/published",
++		token,
++		nil,
++	)
++	if publishedStatus != http.StatusOK {
++		t.Fatalf("published pages status = %d, body = %s", publishedStatus, publishedBody)
++	}
++	var publishedPages []model.Page
++	if err := json.Unmarshal(publishedBody, &publishedPages); err != nil {
++		t.Fatal(err)
++	}
++	if len(publishedPages) != 1 || publishedPages[0].ID != page.ID || !publishedPages[0].IsPublished {
++		t.Fatalf("unexpected published pages: %#v", publishedPages)
++	}
+ 
+ 	infoStatus, infoBody := doAuthorizationTestRequest(
+ 		t,
+@@ -172,6 +190,24 @@ func TestPublicPageHTTPLifecycle(t *testing.T) {
+ 		t.Fatalf("unpublished info status = %d, want %d", missingStatus, http.StatusNotFound)
+ 	}
+ 	assertTreePublished(false)
++	emptyPublishedStatus, emptyPublishedBody := doAuthorizationTestRequest(
++		t,
++		application,
++		http.MethodGet,
++		"/api/spaces/"+space.Slug+"/pages/published",
++		token,
++		nil,
++	)
++	if emptyPublishedStatus != http.StatusOK {
++		t.Fatalf("empty published pages status = %d, body = %s", emptyPublishedStatus, emptyPublishedBody)
++	}
++	var emptyPublishedPages []model.Page
++	if err := json.Unmarshal(emptyPublishedBody, &emptyPublishedPages); err != nil {
++		t.Fatal(err)
++	}
++	if len(emptyPublishedPages) != 0 {
++		t.Fatalf("unpublished pages still listed: %#v", emptyPublishedPages)
++	}
+ 	missingPageStatus, _ := doAuthorizationTestRequest(
+ 		t,
+ 		application,
+diff --git a/backend/internal/handler/page_handler.go b/backend/internal/handler/page_handler.go
+index f9797e6..38a5fb3 100644
+--- a/backend/internal/handler/page_handler.go
++++ b/backend/internal/handler/page_handler.go
+@@ -413,6 +413,20 @@ func (h *PageHandler) ListRecent(w http.ResponseWriter, r *http.Request) {
+ 	json.NewEncoder(w).Encode(pages)
+ }
+ 
++func (h *PageHandler) ListPublished(w http.ResponseWriter, r *http.Request) {
++	slug := chi.URLParam(r, "slug")
++	if !h.checkSpaceAccess(w, r, slug) {
++		return
++	}
++	pages, err := h.publicPageService.ListPublishedPages(slug)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(pages)
++}
++
+ // ClearRecent handles DELETE /api/spaces/{slug}/pages/{id}/recent
+ func (h *PageHandler) ClearRecent(w http.ResponseWriter, r *http.Request) {
+ 	slug := chi.URLParam(r, "slug")
+diff --git a/backend/internal/repository/public_page_repo.go b/backend/internal/repository/public_page_repo.go
+index 0d6d564..c127b38 100644
+--- a/backend/internal/repository/public_page_repo.go
++++ b/backend/internal/repository/public_page_repo.go
+@@ -69,19 +69,34 @@ func (r *PublicPageRepository) GetByPage(spaceID int, pageID string) (*model.Pub
+ }
+ 
+ func (r *PublicPageRepository) ListPublishedPageIDs(spaceID int) (map[string]bool, error) {
+-	rows, err := r.db.Query(`SELECT page_id FROM public_pages WHERE space_id = ?`, spaceID)
++	orderedIDs, err := r.ListPublishedPageIDsOrdered(spaceID)
++	if err != nil {
++		return nil, err
++	}
++	pageIDs := make(map[string]bool, len(orderedIDs))
++	for _, pageID := range orderedIDs {
++		pageIDs[pageID] = true
++	}
++	return pageIDs, nil
++}
++
++func (r *PublicPageRepository) ListPublishedPageIDsOrdered(spaceID int) ([]string, error) {
++	rows, err := r.db.Query(
++		`SELECT page_id FROM public_pages WHERE space_id = ? ORDER BY created_at DESC, page_id ASC`,
++		spaceID,
++	)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to list published pages: %w", err)
+ 	}
+ 	defer rows.Close()
+ 
+-	pageIDs := make(map[string]bool)
++	pageIDs := make([]string, 0)
+ 	for rows.Next() {
+ 		var pageID string
+ 		if err := rows.Scan(&pageID); err != nil {
+ 			return nil, fmt.Errorf("failed to scan published page id: %w", err)
+ 		}
+-		pageIDs[pageID] = true
++		pageIDs = append(pageIDs, pageID)
+ 	}
+ 	if err := rows.Err(); err != nil {
+ 		return nil, fmt.Errorf("failed to iterate published pages: %w", err)
+diff --git a/backend/internal/service/public_page_service.go b/backend/internal/service/public_page_service.go
+index a954c12..a20db1e 100644
+--- a/backend/internal/service/public_page_service.go
++++ b/backend/internal/service/public_page_service.go
+@@ -143,6 +143,27 @@ func (s *PublicPageService) PublishedPageIDs(spaceSlug string) (map[string]bool,
+ 	return s.repo.ListPublishedPageIDs(space.ID)
+ }
+ 
++func (s *PublicPageService) ListPublishedPages(spaceSlug string) ([]*model.Page, error) {
++	space, err := s.spaceRepo.GetBySlug(spaceSlug)
++	if err != nil {
++		return nil, err
++	}
++	pageIDs, err := s.repo.ListPublishedPageIDsOrdered(space.ID)
++	if err != nil {
++		return nil, err
++	}
++	pages := make([]*model.Page, 0, len(pageIDs))
++	for _, pageID := range pageIDs {
++		page, err := s.pageService.GetReadOnlyByID(space.Slug, pageID)
++		if err != nil {
++			continue
++		}
++		page.IsPublished = true
++		pages = append(pages, page)
++	}
++	return pages, nil
++}
++
+ func (s *PublicPageService) Publish(
+ 	spaceSlug, pageID string,
+ 	req *model.UpdatePublicPageRequest,
+diff --git a/frontend/src/api/pages.ts b/frontend/src/api/pages.ts
+index 5634f14..ba82998 100644
+--- a/frontend/src/api/pages.ts
++++ b/frontend/src/api/pages.ts
+@@ -141,6 +141,11 @@ export const pagesApi = {
+     return response.data;
+   },
+ 
++  listPublished: async (spaceSlug: string): Promise<Page[]> => {
++    const response = await apiClient.get<Page[]>(`/spaces/${spaceSlug}/pages/published`);
++    return response.data;
++  },
++
+   clearRecent: async (spaceSlug: string, pageId: string): Promise<void> => {
+     await apiClient.delete(`/spaces/${spaceSlug}/pages/${pageId}/recent`);
+   },
+diff --git a/frontend/src/components/Layout/Sidebar.tsx b/frontend/src/components/Layout/Sidebar.tsx
+index da0fc2e..7689d57 100644
+--- a/frontend/src/components/Layout/Sidebar.tsx
++++ b/frontend/src/components/Layout/Sidebar.tsx
+@@ -35,12 +35,20 @@ export default function Sidebar({ onToggle }: SidebarProps) {
+   const isAdminRole = user?.role === 'admin';
+   const adminTab = new URLSearchParams(location.search).get('tab') || (isAdminRole ? 'users' : 'profile');
+ 
+-  const { starredPages, recentPages } = useSpaceStore();
++  const { publishedPages, starredPages, recentPages } = useSpaceStore();
+   // 区块折叠 / 最近/最爱区页面展开：从用户偏好派生（按用户、按空间持久化）
+   const { getCollapsedSections, getQuickAccessExpandedIds, setCollapsedSections, setQuickAccessExpandedIds } = usePreferenceStore();
+   const sectionsCollapsed = currentSpace ? getCollapsedSections(currentSpace.slug) : {};
+   const sidebarExpandedIds = new Set(currentSpace ? getQuickAccessExpandedIds(currentSpace.slug) : []);
+   const [showAllRecent, setShowAllRecent] = useState(false);
++  const quickAccessGroups = [
++    { title: '发布', key: 'published' },
++    { title: '最近', key: 'recent' },
++    { title: '最爱', key: 'starred' },
++  ];
++  const collapsedQuickAccessGroups = currentSpace
++    ? quickAccessGroups.filter(item => sectionsCollapsed[item.key])
++    : [];
+   const [showUserMenu, setShowUserMenu] = useState(false);
+   const userMenuRef = useRef<HTMLDivElement>(null);
+ 
+@@ -288,55 +296,84 @@ export default function Sidebar({ onToggle }: SidebarProps) {
+ 
+       <PersonalSpaceCard />
+ 
+-      {/* Three sections: 最近 / 最爱 / 文档 */}
++      {/* 发布 / 最近 / 最爱 / 文档 */}
+       <div className="flex-1 overflow-y-auto scrollbar-thin px-2 py-1">
++        {collapsedQuickAccessGroups.length > 0 && (
++          <div className="mb-3 flex h-[30px] items-center gap-0.5 px-1">
++            {collapsedQuickAccessGroups.map((item, index) => (
++              <span key={item.key} className="flex items-center gap-0.5">
++                {index > 0 && <span className="px-0.5 text-xs text-notion-sidebarSecHeader">·</span>}
++                <button
++                  type="button"
++                  onClick={() => toggleSection(item.key)}
++                  className="rounded px-1 py-0.5 text-xs font-medium text-notion-sidebarSecHeader transition-colors hover:bg-notion-hover"
++                >
++                  {item.title}
++                </button>
++              </span>
++            ))}
++          </div>
++        )}
++
++        {/* 发布 */}
++        {currentSpace && !sectionsCollapsed['published'] && (
++          <div className="mb-3">
++            <SectionHeader title="发布" sectionKey="published" />
++            <div>
++              {publishedPages.length === 0 ? (
++                <div className="text-xs text-notion-textSecondary px-2 py-1.5">暂无公开页面</div>
++              ) : (
++                publishedPages.map(p => (
++                  <PageTreeItem key={p.id} page={p} level={0} expandedPageIds={sidebarExpandedIds} onToggleExpand={handleSidebarToggleExpand} />
++                ))
++              )}
++            </div>
++          </div>
++        )}
++
+         {/* 最近 */}
+-        {currentSpace && (
++        {currentSpace && !sectionsCollapsed['recent'] && (
+           <div className="mb-3">
+             <SectionHeader title="最近" sectionKey="recent" />
+-            {!sectionsCollapsed['recent'] && (
+-              <div>
+-                {recentPages.length === 0 ? (
+-                  <div className="text-xs text-notion-textSecondary px-2 py-1.5">暂无最近访问</div>
+-                ) : (
+-                  <>
+-                    {(showAllRecent ? recentPages.slice(0, 20) : recentPages.slice(0, 5)).map(p => (
+-                      <PageTreeItem key={p.id} page={p} level={0} expandedPageIds={sidebarExpandedIds} onToggleExpand={handleSidebarToggleExpand} />
+-                    ))}
+-                    {!showAllRecent && recentPages.length > 5 && (
+-                      <button
+-                        onClick={() => setShowAllRecent(true)}
+-                        className="w-full flex items-center h-[30px] rounded-md hover:bg-notion-hover transition-colors text-left"
+-                        style={{ paddingLeft: '16px', paddingRight: '8px' }}
+-                      >
+-                        <span className="flex items-center justify-center flex-shrink-0 mr-2" style={{ width: '22px', height: '18px' }}>
+-                          <span className="text-sm font-medium text-notion-textSecondary">…</span>
+-                        </span>
+-                        <span className="text-sm font-medium text-notion-textSecondary">显示更多</span>
+-                      </button>
+-                    )}
+-                  </>
+-                )}
+-              </div>
+-            )}
++            <div>
++              {recentPages.length === 0 ? (
++                <div className="text-xs text-notion-textSecondary px-2 py-1.5">暂无最近访问</div>
++              ) : (
++                <>
++                  {(showAllRecent ? recentPages.slice(0, 20) : recentPages.slice(0, 5)).map(p => (
++                    <PageTreeItem key={p.id} page={p} level={0} expandedPageIds={sidebarExpandedIds} onToggleExpand={handleSidebarToggleExpand} />
++                  ))}
++                  {!showAllRecent && recentPages.length > 5 && (
++                    <button
++                      onClick={() => setShowAllRecent(true)}
++                      className="w-full flex items-center h-[30px] rounded-md hover:bg-notion-hover transition-colors text-left"
++                      style={{ paddingLeft: '16px', paddingRight: '8px' }}
++                    >
++                      <span className="flex items-center justify-center flex-shrink-0 mr-2" style={{ width: '22px', height: '18px' }}>
++                        <span className="text-sm font-medium text-notion-textSecondary">…</span>
++                      </span>
++                      <span className="text-sm font-medium text-notion-textSecondary">显示更多</span>
++                    </button>
++                  )}
++                </>
++              )}
++            </div>
+           </div>
+         )}
+ 
+         {/* 最爱 */}
+-        {currentSpace && (
++        {currentSpace && !sectionsCollapsed['starred'] && (
+           <div className="mb-3">
+             <SectionHeader title="最爱" sectionKey="starred" />
+-            {!sectionsCollapsed['starred'] && (
+-              <div>
+-                {starredPages.length === 0 ? (
+-                  <div className="text-xs text-notion-textSecondary px-2 py-1.5">暂无收藏页面</div>
+-                ) : (
+-                  starredPages.map(p => (
+-                    <PageTreeItem key={p.id} page={p} level={0} expandedPageIds={sidebarExpandedIds} onToggleExpand={handleSidebarToggleExpand} />
+-                  ))
+-                )}
+-              </div>
+-            )}
++            <div>
++              {starredPages.length === 0 ? (
++                <div className="text-xs text-notion-textSecondary px-2 py-1.5">暂无收藏页面</div>
++              ) : (
++                starredPages.map(p => (
++                  <PageTreeItem key={p.id} page={p} level={0} expandedPageIds={sidebarExpandedIds} onToggleExpand={handleSidebarToggleExpand} />
++                ))
++              )}
++            </div>
+           </div>
+         )}
+ 
+diff --git a/frontend/src/pages/PageViewPage.tsx b/frontend/src/pages/PageViewPage.tsx
+index 7197bc0..72f0eb7 100644
+--- a/frontend/src/pages/PageViewPage.tsx
++++ b/frontend/src/pages/PageViewPage.tsx
+@@ -622,6 +622,7 @@ export default function PageViewPage() {
+         };
+         setPublicPageSettings(nextSettings);
+         void refreshPageTree();
++        void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
+         showToast('已取消公开发布');
+       } else {
+         const nextSettings = await publicationApi.update(activeSpaceSlug, currentPage.id, {
+@@ -630,6 +631,7 @@ export default function PageViewPage() {
+         if (publicPageToggleRequestRef.current !== requestId || publicPageContextKeyRef.current !== requestContextKey) return;
+         setPublicPageSettings(nextSettings);
+         void refreshPageTree();
++        void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
+         showToast('页面已公开发布');
+       }
+     } catch {
+@@ -770,6 +772,7 @@ export default function PageViewPage() {
+             if (publicPageContextKeyRef.current === publicPageContextKey) {
+               setPublicPageSettings(nextSettings);
+               void refreshPageTree();
++              void useSpaceStore.getState().fetchPublished(activeSpaceSlug);
+             }
+           }}
+         />
+diff --git a/frontend/src/stores/spaceStore.ts b/frontend/src/stores/spaceStore.ts
+index 8778f8e..0f68198 100644
+--- a/frontend/src/stores/spaceStore.ts
++++ b/frontend/src/stores/spaceStore.ts
+@@ -9,6 +9,7 @@ interface SpaceState {
+   // pageTree 是为哪个 slug 加载的；切换 space 后到新树到达前，pageTree 仍是旧值，
+   // 调用方需要用这个字段判断 pageTree 是否对当前 slug 有效，避免误用旧 space 的树。
+   pageTreeSlug: string | null;
++  publishedPages: Page[];
+   starredPages: Page[];
+   recentPages: Page[];
+   isLoading: boolean;
+@@ -19,6 +20,7 @@ interface SpaceState {
+   refreshPageTree: () => Promise<void>;
+   fetchStarred: (spaceSlug: string) => Promise<void>;
+   fetchRecent: (spaceSlug: string) => Promise<void>;
++  fetchPublished: (spaceSlug: string) => Promise<void>;
+   refreshStarredAndRecent: () => Promise<void>;
+   refreshAll: () => Promise<void>;
+ }
+@@ -28,6 +30,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
+   currentSpace: null,
+   pageTree: [],
+   pageTreeSlug: null,
++  publishedPages: [],
+   starredPages: [],
+   recentPages: [],
+   isLoading: false,
+@@ -47,10 +50,11 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
+     set({ currentSpace: space });
+     if (space) {
+       get().fetchPageTree(space.slug);
++      get().fetchPublished(space.slug);
+       get().fetchStarred(space.slug);
+       get().fetchRecent(space.slug);
+     } else {
+-      set({ pageTree: [], pageTreeSlug: null, starredPages: [], recentPages: [] });
++      set({ pageTree: [], pageTreeSlug: null, publishedPages: [], starredPages: [], recentPages: [] });
+     }
+   },
+ 
+@@ -89,6 +93,15 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
+     }
+   },
+ 
++  fetchPublished: async (spaceSlug) => {
++    try {
++      const pages = await pagesApi.listPublished(spaceSlug);
++      set({ publishedPages: pages || [] });
++    } catch (error: any) {
++      console.error('Failed to fetch published pages:', error);
++    }
++  },
++
+   refreshStarredAndRecent: async () => {
+     const { currentSpace } = get();
+     if (currentSpace) {
+@@ -103,6 +116,7 @@ export const useSpaceStore = create<SpaceState>((set, get) => ({
+     if (currentSpace) {
+       await Promise.all([
+         get().fetchPageTree(currentSpace.slug),
++        get().fetchPublished(currentSpace.slug),
+         get().fetchStarred(currentSpace.slug),
+         get().fetchRecent(currentSpace.slug),
+       ]);
