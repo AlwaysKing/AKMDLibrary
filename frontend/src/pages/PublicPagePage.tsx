@@ -14,24 +14,40 @@ import {
   PublicPageView,
   publicPagesApi,
 } from '../api/publicPages';
+import { SiteSettings, siteSettingsApi } from '../api/siteSettings';
 import PublicContentRenderer from '../components/PublicPage/PublicContentRenderer';
+
+const DEFAULT_SITE_NAME = 'MD Library';
 
 function PublicPageShell({
   children,
   fullWidth = false,
   accessKey,
   breadcrumb = [],
+  siteSettings,
 }: {
   children: React.ReactNode;
   fullWidth?: boolean;
   accessKey?: string;
   breadcrumb?: PublicPageView['breadcrumb'];
+  siteSettings: SiteSettings;
 }) {
   const hasBreadcrumb = !!accessKey && breadcrumb.length > 0;
+  const siteName = siteSettings.site_name || DEFAULT_SITE_NAME;
   const publicPath = (pageId: string, index: number) => (
     index === 0
       ? `/public/${accessKey}`
       : `/public/${accessKey}/${encodeURIComponent(pageId)}`
+  );
+  const siteBrand = (
+    <span className="flex shrink-0 items-center gap-1.5 px-1.5 py-0.5 text-notion-textSecondary">
+      {siteSettings.logo ? (
+        <img src={siteSettings.logo} alt="" className="h-5 w-5 shrink-0 object-contain" />
+      ) : (
+        <Globe2 className="h-4 w-4 shrink-0" strokeWidth={1.8} />
+      )}
+      {siteName}
+    </span>
   );
 
   return (
@@ -41,10 +57,7 @@ function PublicPageShell({
           {hasBreadcrumb ? (
             <>
               <nav aria-label="公开页面路径" className="flex min-w-0 items-center gap-1">
-                <span className="flex shrink-0 items-center gap-1.5 px-1.5 py-0.5 text-notion-textSecondary">
-                  <Globe2 className="h-4 w-4" strokeWidth={1.8} />
-                  AKMDLibrary
-                </span>
+                {siteBrand}
                 {breadcrumb.map((item, index) => (
                   <span key={item.id} className="flex min-w-0 items-center gap-1">
                     <span className="shrink-0 text-notion-border" aria-hidden="true">/</span>
@@ -66,8 +79,7 @@ function PublicPageShell({
             </>
           ) : (
             <>
-              <Globe2 className="h-4 w-4 text-notion-textSecondary" strokeWidth={1.8} />
-              <span>AKMDLibrary</span>
+              {siteBrand}
               <span className="text-notion-border">/</span>
               <span>公开页面</span>
             </>
@@ -93,9 +105,9 @@ function PublicPageLoading() {
   );
 }
 
-function PublicPageMissing() {
+function PublicPageMissing({ siteSettings }: { siteSettings: SiteSettings }) {
   return (
-    <PublicPageShell>
+    <PublicPageShell siteSettings={siteSettings}>
       <div className="flex flex-col items-center py-20 text-center">
         <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-white text-notion-textSecondary shadow-sm">
           <FileText className="h-5 w-5" />
@@ -114,20 +126,34 @@ export default function PublicPagePage() {
   }>();
   const [info, setInfo] = useState<PublicPageInfo | null>(null);
   const [page, setPage] = useState<PublicPageView | null>(null);
+  const [siteSettings, setSiteSettings] = useState<SiteSettings>({});
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [password, setPassword] = useState('');
   const [unlocking, setUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState('');
+  const siteName = siteSettings.site_name || DEFAULT_SITE_NAME;
+
+  useEffect(() => {
+    let cancelled = false;
+    siteSettingsApi.get()
+      .then((settings) => {
+        if (!cancelled) setSiteSettings(settings);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!page?.title) return;
     const previousTitle = document.title;
-    document.title = `${page.title} - AKMDLibrary`;
+    document.title = `${page.title} - ${siteName}`;
     return () => {
       document.title = previousTitle;
     };
-  }, [page?.title]);
+  }, [page?.title, siteName]);
 
   const loadContent = useCallback(async (signal?: AbortSignal) => {
     const content = await publicPagesApi.getContent(accessKey, pageId);
@@ -211,11 +237,11 @@ export default function PublicPagePage() {
   };
 
   if (loading) return <PublicPageLoading />;
-  if (notFound || !info) return <PublicPageMissing />;
+  if (notFound || !info) return <PublicPageMissing siteSettings={siteSettings} />;
 
   if (!info.unlocked) {
     return (
-      <PublicPageShell>
+      <PublicPageShell siteSettings={siteSettings}>
         <div className="mx-auto max-w-md rounded-2xl border border-notion-border bg-white p-7 shadow-sm">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#f1f1ef] text-notion-text">
             <Lock className="h-5 w-5" />
@@ -257,7 +283,7 @@ export default function PublicPagePage() {
 
   if (!page) {
     return (
-      <PublicPageShell>
+      <PublicPageShell siteSettings={siteSettings}>
         <div className="flex flex-col items-center py-16 text-center">
           <p className="text-sm text-notion-textSecondary">页面内容未能加载。</p>
           <button
@@ -285,6 +311,7 @@ export default function PublicPagePage() {
       fullWidth
       accessKey={accessKey}
       breadcrumb={page.breadcrumb}
+      siteSettings={siteSettings}
     >
       <article className="min-h-full bg-notion-bg">
         {showCover && (
@@ -336,7 +363,7 @@ export default function PublicPagePage() {
         </div>
       </article>
       <footer className="border-t border-notion-border py-8 text-center text-xs text-notion-textSecondary">
-        此页面由 AKMDLibrary 独立公开分享
+        此页面由 {siteName} 独立公开分享
       </footer>
     </PublicPageShell>
   );

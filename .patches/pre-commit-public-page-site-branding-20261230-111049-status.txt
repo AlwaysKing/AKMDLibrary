@@ -1,0 +1,3 @@
+ M frontend/src/pages/PublicPagePage.tsx
+?? .patches/pre-commit-public-page-site-branding-20261230-111049-status.txt
+?? .patches/pre-commit-public-page-site-branding-20261230-111049.patch
